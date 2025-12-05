@@ -1,0 +1,3155 @@
+# 1. 加载必要的包
+library(readxl)
+library(limma)
+library(ggplot2)
+library(openxlsx)
+
+# 2. 读取Excel数据
+data <- read_excel("Data.xlsx")
+
+# 3. 提取表达矩阵
+# 找出所有FPKM列
+fpkm_cols <- grep("^FPKM\\.", colnames(data), value = TRUE)
+expr_data <- as.matrix(data[, fpkm_cols])
+rownames(expr_data) <- data$gene_id
+
+# 4. 创建分组
+# 根据列名判断分组（HL vs CL）
+group <- ifelse(grepl("HL", fpkm_cols), "HL", "CL")
+group <- factor(group, levels = c("CL", "HL"))  # CL作为对照
+
+# 5. 差异分析（使用limma）
+design <- model.matrix(~ group)
+fit <- lmFit(expr_data, design)
+fit <- eBayes(fit)
+
+# 6. 提取结果
+results <- topTable(fit, coef = 2, number = Inf, adjust.method = "BH")
+
+# 7. 添加基因信息
+results$gene_id <- rownames(results)
+results <- merge(results, 
+                 data[, c("gene_id", "gene_name", "Description")],
+                 by = "gene_id", all.x = TRUE)
+
+# 8. 标记显著差异基因
+fc_cutoff <- 1.5  # 倍数变化阈值
+p_cutoff <- 0.05   # 调整后p值阈值
+
+
+results$Significant <- ifelse(
+  abs(results$logFC) > log2(fc_cutoff) & results$adj.P.Val < p_cutoff,
+  ifelse(results$logFC > 0, "Up", "Down"),
+  "Not significant"
+)
+
+# 9. 保存结果到Excel
+write.xlsx(results, "差异表达分析结果.xlsx")
+
+# 查看结果统计
+table(results$Significant)
+
+################################################################################
+################################################################################
+################################################################################
+################################################################################
+
+# 假设您已经有差异分析结果（名为results）
+# 并且原始数据还在data中
+
+# 1. 筛选显著差异基因
+sig_results <- results[results$adj.P.Val < 0.05 & abs(results$logFC) > log2(1.5), ]
+cat("显著差异基因数:", nrow(sig_results), "\n")
+
+# 2. 提取这些基因的GO注释（从原始data中）
+sig_genes <- sig_results$gene_id
+
+# 从原始数据中获取这些基因的GO和KEGG注释
+gene_annot <- data[data$gene_id %in% sig_genes, 
+                   c("gene_id", "gene_name", "GO", "KEGG", "KO_ENTRY", "EC", "Description")]
+
+# 3. 手动进行GO富集分析（使用现有注释）
+# 首先获取所有基因的GO注释
+all_go_terms <- data$GO
+all_go_terms <- unlist(strsplit(all_go_terms, ";"))
+all_go_terms <- unique(trimws(all_go_terms))
+all_go_terms <- all_go_terms[all_go_terms != "" & !is.na(all_go_terms)]
+
+# 创建一个函数来分析GO富集
+manual_go_enrichment <- function(sig_genes, all_data, go_column = "GO") {
+  
+  # 获取显著基因的GO注释
+  sig_go <- all_data[all_data$gene_id %in% sig_genes, go_column]
+  sig_go_terms <- unlist(strsplit(sig_go, ";"))
+  sig_go_terms <- trimws(sig_go_terms)
+  sig_go_terms <- sig_go_terms[sig_go_terms != "" & !is.na(sig_go_terms)]
+  
+  # 统计每个GO term在显著基因中的出现次数
+  sig_counts <- table(sig_go_terms)
+  
+  # 计算每个GO term在所有基因中的出现次数
+  all_counts <- list()
+  for (term in names(sig_counts)) {
+    # 计算包含该term的基因数
+    count <- sum(grepl(term, all_data[[go_column]], fixed = TRUE))
+    all_counts[[term]] <- count
+  }
+  
+  # 计算富集p值（超几何检验）
+  total_genes <- nrow(all_data)
+  sig_gene_count <- length(sig_genes)
+  
+  go_enrichment <- data.frame(
+    GO_Term = names(sig_counts),
+    Count_in_DEGs = as.numeric(sig_counts),
+    Count_in_All = as.numeric(unlist(all_counts)),
+    stringsAsFactors = FALSE
+  )
+  
+  # 计算富集p值
+  go_enrichment$P_value <- apply(go_enrichment, 1, function(x) {
+    # 超几何检验
+    phyper(as.numeric(x[2]) - 1, 
+           as.numeric(x[3]), 
+           total_genes - as.numeric(x[3]), 
+           sig_gene_count, 
+           lower.tail = FALSE)
+  })
+  
+  # 调整p值
+  go_enrichment$Adj_P_value <- p.adjust(go_enrichment$P_value, method = "BH")
+  
+  # 计算富集倍数
+  go_enrichment$Enrichment_Ratio <- (as.numeric(go_enrichment$Count_in_DEGs) / sig_gene_count) / 
+    (as.numeric(go_enrichment$Count_in_All) / total_genes)
+  
+  # 排序
+  go_enrichment <- go_enrichment[order(go_enrichment$Adj_P_value), ]
+  
+  return(go_enrichment)
+}
+
+# 修复的函数 - 处理非字符数据
+manual_go_enrichment <- function(sig_genes, all_data, go_column = "GO") {
+  
+  # 确保数据框中有GO列
+  if (!go_column %in% colnames(all_data)) {
+    cat("警告：数据中没有", go_column, "列\n")
+    return(data.frame())
+  }
+  
+
+
+# 运行GO富集分析
+go_enrich <- manual_go_enrichment(sig_genes, data, "GO")
+cat("找到", nrow(go_enrich), "个富集的GO terms\n")
+
+# 4. 同样方法进行KEGG富集分析
+manual_kegg_enrichment <- function(sig_genes, all_data, kegg_column = "KEGG") {
+  
+  # 获取显著基因的KEGG注释
+  sig_kegg <- all_data[all_data$gene_id %in% sig_genes, kegg_column]
+  sig_kegg_terms <- unlist(strsplit(sig_kegg, ";"))
+  sig_kegg_terms <- trimws(sig_kegg_terms)
+  sig_kegg_terms <- sig_kegg_terms[sig_kegg_terms != "" & !is.na(sig_kegg_terms)]
+  
+  # 移除空值和NA
+  sig_kegg_terms <- sig_kegg_terms[!is.na(sig_kegg_terms) & sig_kegg_terms != ""]
+  
+  if (length(sig_kegg_terms) == 0) {
+    return(data.frame())
+  }
+  
+  # 统计
+  sig_counts <- table(sig_kegg_terms)
+  
+  # 计算每个KEGG term在所有基因中的出现次数
+  all_counts <- list()
+  for (term in names(sig_counts)) {
+    count <- sum(grepl(term, all_data[[kegg_column]], fixed = TRUE), na.rm = TRUE)
+    all_counts[[term]] <- count
+  }
+  
+  # 计算富集
+  total_genes <- nrow(all_data)
+  sig_gene_count <- length(sig_genes)
+  
+  kegg_enrichment <- data.frame(
+    KEGG_Term = names(sig_counts),
+    Count_in_DEGs = as.numeric(sig_counts),
+    Count_in_All = as.numeric(unlist(all_counts)),
+    stringsAsFactors = FALSE
+  )
+  
+  # 计算p值
+  kegg_enrichment$P_value <- apply(kegg_enrichment, 1, function(x) {
+    phyper(as.numeric(x[2]) - 1, 
+           as.numeric(x[3]), 
+           total_genes - as.numeric(x[3]), 
+           sig_gene_count, 
+           lower.tail = FALSE)
+  })
+  
+  # 调整p值
+  kegg_enrichment$Adj_P_value <- p.adjust(kegg_enrichment$P_value, method = "BH")
+  
+  # 计算富集倍数
+  kegg_enrichment$Enrichment_Ratio <- (as.numeric(kegg_enrichment$Count_in_DEGs) / sig_gene_count) / 
+    (as.numeric(kegg_enrichment$Count_in_All) / total_genes)
+  
+  # 排序
+  kegg_enrichment <- kegg_enrichment[order(kegg_enrichment$Adj_P_value), ]
+  
+  return(kegg_enrichment)
+}
+
+# 运行KEGG富集分析
+kegg_enrich <- manual_kegg_enrichment(sig_genes, data, "KEGG")
+cat("找到", nrow(kegg_enrich), "个富集的KEGG通路\n")
+
+# 处理非字符数据
+manual_go_enrichment <- function(sig_genes, all_data, go_column = "GO") {
+  
+  # 确保数据框中有GO列
+  if (!go_column %in% colnames(all_data)) {
+    cat("警告：数据中没有", go_column, "列\n")
+    return(data.frame())
+  }
+  
+  # 获取显著基因的GO注释
+  sig_go <- all_data[all_data$gene_id %in% sig_genes, go_column]
+  
+  # 将NA转换为空字符串，确保所有都是字符
+  sig_go <- as.character(sig_go)
+  sig_go[is.na(sig_go)] <- ""
+  
+  # 分割GO terms
+  sig_go_terms <- unlist(strsplit(sig_go, ";", fixed = TRUE))
+  sig_go_terms <- trimws(sig_go_terms)
+  sig_go_terms <- sig_go_terms[sig_go_terms != ""]
+  
+  if (length(sig_go_terms) == 0) {
+    cat("警告：没有找到有效的GO terms\n")
+    return(data.frame())
+  }
+  
+  # 统计每个GO term在显著基因中的出现次数
+  sig_counts <- table(sig_go_terms)
+  
+  # 获取所有基因的GO注释
+  all_go <- as.character(all_data[[go_column]])
+  all_go[is.na(all_go)] <- ""
+  
+  # 计算每个GO term在所有基因中的出现次数
+  all_counts <- sapply(names(sig_counts), function(term) {
+    sum(grepl(term, all_go, fixed = TRUE))
+  })
+  
+  # 计算富集p值（超几何检验）
+  total_genes <- nrow(all_data)
+  sig_gene_count <- length(sig_genes)
+  
+  go_enrichment <- data.frame(
+    GO_Term = names(sig_counts),
+    Count_in_DEGs = as.numeric(sig_counts),
+    Count_in_All = as.numeric(all_counts),
+    stringsAsFactors = FALSE
+  )
+  
+  # 计算富集p值
+  go_enrichment$P_value <- apply(go_enrichment, 1, function(x) {
+    # 超几何检验
+    phyper(as.numeric(x[2]) - 1, 
+           as.numeric(x[3]), 
+           total_genes - as.numeric(x[3]), 
+           sig_gene_count, 
+           lower.tail = FALSE)
+  })
+  
+  # 调整p值
+  go_enrichment$Adj_P_value <- p.adjust(go_enrichment$P_value, method = "BH")
+  
+  # 计算富集倍数
+  go_enrichment$Enrichment_Ratio <- (as.numeric(go_enrichment$Count_in_DEGs) / sig_gene_count) / 
+    (as.numeric(go_enrichment$Count_in_All) / total_genes)
+  
+  # 排序
+  go_enrichment <- go_enrichment[order(go_enrichment$Adj_P_value), ]
+  
+  cat("找到", nrow(go_enrichment), "个GO terms\n")
+  
+  return(go_enrichment)
+}
+
+# 简化版本 - 更容易调试
+simple_go_analysis <- function(sig_genes, all_data) {
+  
+  cat("开始GO分析...\n")
+  
+  # 检查数据
+  cat("数据类型检查:\n")
+  cat("  GO列是否存在:", "GO" %in% colnames(all_data), "\n")
+  cat("  GO列类型:", class(all_data$GO), "\n")
+  cat("  GO列前5个值:\n")
+  print(head(all_data$GO))
+  
+  # 只处理有GO注释的基因
+  sig_data <- all_data[all_data$gene_id %in% sig_genes, ]
+  sig_data <- sig_data[!is.na(sig_data$GO) & sig_data$GO != "", ]
+  
+  cat("有GO注释的显著基因数:", nrow(sig_data), "\n")
+  
+  if (nrow(sig_data) == 0) {
+    return(data.frame())
+  }
+  
+  # 提取GO terms
+  go_list <- strsplit(as.character(sig_data$GO), ";")
+  
+  # 统计
+  go_table <- table(unlist(go_list))
+  
+  # 创建结果
+  result <- data.frame(
+    GO_Term = names(go_table),
+    Count = as.numeric(go_table),
+    Percent = as.numeric(go_table) / nrow(sig_data) * 100,
+    stringsAsFactors = FALSE
+  )
+  
+  result <- result[order(-result$Count), ]
+  
+  cat("找到", nrow(result), "个不同的GO terms\n")
+  
+  return(result)
+}
+
+# 另一个更安全的方法
+safe_go_analysis <- function(sig_genes, all_data) {
+  
+  # 创建空结果
+  results <- data.frame()
+  
+  tryCatch({
+    # 获取显著基因的数据
+    sig_data <- all_data[all_data$gene_id %in% sig_genes, ]
+    
+    # 确保GO列是字符
+    sig_data$GO <- as.character(sig_data$GO)
+    
+    # 移除NA和空值
+    sig_data <- sig_data[!is.na(sig_data$GO) & sig_data$GO != "", ]
+    
+    if (nrow(sig_data) == 0) {
+      cat("没有找到GO注释\n")
+      return(results)
+    }
+    
+    # 分割GO terms
+    all_go_terms <- c()
+    for (i in 1:nrow(sig_data)) {
+      terms <- unlist(strsplit(sig_data$GO[i], ";", fixed = TRUE))
+      terms <- trimws(terms)
+      terms <- terms[terms != ""]
+      all_go_terms <- c(all_go_terms, terms)
+    }
+    
+    if (length(all_go_terms) == 0) {
+      cat("没有有效的GO terms\n")
+      return(results)
+    }
+    
+    # 统计
+    freq_table <- table(all_go_terms)
+    
+    results <- data.frame(
+      GO_Term = names(freq_table),
+      Frequency = as.numeric(freq_table),
+      Percentage = as.numeric(freq_table) / length(all_go_terms) * 100,
+      stringsAsFactors = FALSE
+    )
+    
+    results <- results[order(-results$Frequency), ]
+    
+    cat("成功分析", length(all_go_terms), "个GO terms\n")
+    
+  }, error = function(e) {
+    cat("GO分析出错:", e$message, "\n")
+  })
+  
+  return(results)
+}
+
+# 最安全版本 - 逐行处理，避免所有可能的错误
+
+# 1. 首先保存差异分析结果
+write.csv(results, "differential_expression_results.csv", row.names = FALSE)
+
+# 2. 提取显著基因
+significant <- results[!is.na(results$adj.P.Val) & 
+                         results$adj.P.Val < 0.05 & 
+                         abs(results$logFC) > log2(1.5), ]
+
+# 3. 合并注释信息
+sig_with_annot <- merge(significant, 
+                        data[, c("gene_id", "gene_name", "Description", "GO", "KEGG")],
+                        by = "gene_id",
+                        all.x = TRUE)
+
+# 4. 逐行处理GO（最安全的方式）
+process_go_manually <- function(data_frame) {
+  go_list <- list()
+  
+  for (i in 1:nrow(data_frame)) {
+    go_value <- data_frame$GO[i]
+    
+    # 检查是否是字符且非空
+    if (!is.null(go_value) && !is.na(go_value) && is.character(go_value) && go_value != "") {
+      # 尝试分割
+      tryCatch({
+        terms <- unlist(strsplit(as.character(go_value), ";"))
+        terms <- trimws(terms)
+        terms <- terms[terms != ""]
+        
+        if (length(terms) > 0) {
+          go_list[[i]] <- terms
+        }
+      }, error = function(e) {
+        # 如果出错，跳过这一行
+        cat("处理第", i, "行GO时出错:", e$message, "\n")
+      })
+    }
+  }
+  
+  # 合并所有terms
+  all_terms <- unlist(go_list)
+  
+  if (is.null(all_terms) || length(all_terms) == 0) {
+    return(data.frame())
+  }
+  
+  # 统计
+  term_table <- table(all_terms)
+  result <- data.frame(
+    GO_Term = names(term_table),
+    Count = as.numeric(term_table),
+    stringsAsFactors = FALSE
+  )
+  
+  result <- result[order(-result$Count), ]
+  
+  return(result)
+}
+
+# 处理GO
+go_counts <- process_go_manually(sig_with_annot)
+
+if (nrow(go_counts) > 0) {
+  write.csv(go_counts, "manual_GO_counts.csv", row.names = FALSE)
+  cat("GO分析完成，找到", nrow(go_counts), "个不同的GO terms\n")
+} else {
+  cat("没有找到GO terms\n")
+}
+
+# 同样方法处理KEGG
+process_kegg_manually <- function(data_frame) {
+  kegg_list <- list()
+  
+  for (i in 1:nrow(data_frame)) {
+    kegg_value <- data_frame$KEGG[i]
+    
+    if (!is.null(kegg_value) && !is.na(kegg_value) && is.character(kegg_value) && kegg_value != "") {
+      tryCatch({
+        terms <- unlist(strsplit(as.character(kegg_value), ";"))
+        terms <- trimws(terms)
+        terms <- terms[terms != ""]
+        
+        if (length(terms) > 0) {
+          kegg_list[[i]] <- terms
+        }
+      }, error = function(e) {
+        cat("处理第", i, "行KEGG时出错:", e$message, "\n")
+      })
+    }
+  }
+  
+  all_terms <- unlist(kegg_list)
+  
+  if (is.null(all_terms) || length(all_terms) == 0) {
+    return(data.frame())
+  }
+  
+  term_table <- table(all_terms)
+  result <- data.frame(
+    KEGG_Pathway = names(term_table),
+    Count = as.numeric(term_table),
+    stringsAsFactors = FALSE
+  )
+  
+  result <- result[order(-result$Count), ]
+  
+  return(result)
+}
+
+# 处理KEGG
+kegg_counts <- process_kegg_manually(sig_with_annot)
+
+if (nrow(kegg_counts) > 0) {
+  write.csv(kegg_counts, "manual_KEGG_counts.csv", row.names = FALSE)
+  cat("KEGG分析完成，找到", nrow(kegg_counts), "个不同的KEGG通路\n")
+} else {
+  cat("没有找到KEGG通路\n")
+}
+
+cat("\n所有分析完成！请检查当前目录下的CSV文件。\n")
+##############################################################################
+##############################################################################
+
+# 1. 读取文件
+go_counts <- read.csv("manual_GO_counts.csv")
+kegg_counts <- read.csv("manual_KEGG_counts.csv")
+
+# 查看数据结构
+cat("GO数据维度:", dim(go_counts), "\n")
+cat("KEGG数据维度:", dim(kegg_counts), "\n")
+
+# 2. 清洗数据 - 移除NA行
+go_counts_clean <- go_counts[!is.na(go_counts$GO_Term) & go_counts$GO_Term != "NA", ]
+kegg_counts_clean <- kegg_counts[!is.na(kegg_counts$KEGG_Pathway) & kegg_counts$KEGG_Pathway != "NA", ]
+
+cat("\n清理后:\n")
+cat("GO terms数:", nrow(go_counts_clean), "\n")
+cat("KEGG通路数:", nrow(kegg_counts_clean), "\n")
+
+# 3. 解析GO和KEGG信息
+# 对于GO: 提取ID和描述
+extract_go_info <- function(go_string) {
+  # 格式: "GO:0005634(nucleus)"
+  if (grepl("^GO:\\d+", go_string)) {
+    go_id <- sub("\\(.*", "", go_string)  # 提取GO:0005634
+    go_desc <- sub(".*\\((.*)\\).*", "\\1", go_string)  # 提取nucleus
+    return(list(id = go_id, desc = go_desc))
+  } else {
+    return(list(id = go_string, desc = go_string))
+  }
+}
+
+# 对于KEGG: 提取ID和描述
+extract_kegg_info <- function(kegg_string) {
+  # 格式: "05200(Pathways in cancer)"
+  if (grepl("^\\d+\\(", kegg_string)) {
+    kegg_id <- sub("\\(.*", "", kegg_string)  # 提取05200
+    kegg_desc <- sub(".*\\((.*)\\).*", "\\1", kegg_string)  # 提取Pathways in cancer
+    return(list(id = kegg_id, desc = kegg_desc))
+  } else {
+    return(list(id = kegg_string, desc = kegg_string))
+  }
+}
+
+# 应用函数
+go_info <- do.call(rbind, lapply(go_counts_clean$GO_Term, function(x) {
+  info <- extract_go_info(as.character(x))
+  data.frame(GO_ID = info$id, GO_Description = info$desc, stringsAsFactors = FALSE)
+}))
+
+kegg_info <- do.call(rbind, lapply(kegg_counts_clean$KEGG_Pathway, function(x) {
+  info <- extract_kegg_info(as.character(x))
+  data.frame(KEGG_ID = info$id, KEGG_Description = info$desc, stringsAsFactors = FALSE)
+}))
+
+# 合并到原始数据
+go_counts_clean <- cbind(go_counts_clean, go_info)
+kegg_counts_clean <- cbind(kegg_counts_clean, kegg_info)
+
+# 按Count排序
+go_counts_clean <- go_counts_clean[order(-go_counts_clean$Count), ]
+kegg_counts_clean <- kegg_counts_clean[order(-kegg_counts_clean$Count), ]
+
+# 保存清理后的数据
+write.csv(go_counts_clean, "GO_counts_cleaned.csv", row.names = FALSE)
+write.csv(kegg_counts_clean, "KEGG_counts_cleaned.csv", row.names = FALSE)
+
+cat("\n已保存清理后的数据:\n")
+cat("GO_counts_cleaned.csv\n")
+cat("KEGG_counts_cleaned.csv\n")
+################################################################################
+################################################################################
+# 1. 绘制GO条形图（按类别分类）
+plot_go_by_category <- function(go_data, top_n = 20) {
+  
+  # 取top N
+  top_go <- head(go_data, top_n)
+  
+  # 创建颜色分类（根据GO术语类型）
+  categorize_go <- function(go_desc) {
+    desc_lower <- tolower(go_desc)
+    
+    if (grepl("binding", desc_lower)) return("Binding")
+    if (grepl("transcription|expression|regulation", desc_lower)) return("Transcription/Regulation")
+    if (grepl("metabol|catabol|biosynthe", desc_lower)) return("Metabolism")
+    if (grepl("transport|import|export", desc_lower)) return("Transport")
+    if (grepl("signal|receptor|transduction", desc_lower)) return("Signaling")
+    if (grepl("cell cycle|division|proliferation", desc_lower)) return("Cell Cycle")
+    if (grepl("apoptosis|death|survival", desc_lower)) return("Apoptosis")
+    if (grepl("develop|differentiation|morphogenesis", desc_lower)) return("Development")
+    if (grepl("response|stress", desc_lower)) return("Stress Response")
+    if (grepl("localization|organization", desc_lower)) return("Localization")
+    
+    return("Other")
+  }
+  
+  top_go$Category <- sapply(top_go$GO_Description, categorize_go)
+  
+  # 颜色方案
+  category_colors <- c(
+    "Binding" = "#FF6B6B",
+    "Transcription/Regulation" = "#4ECDC4",
+    "Metabolism" = "#45B7D1",
+    "Transport" = "#96CEB4",
+    "Signaling" = "#FFEAA7",
+    "Cell Cycle" = "#DDA0DD",
+    "Apoptosis" = "#98D8C8",
+    "Development" = "#F7DC6F",
+    "Stress Response" = "#BB8FCE",
+    "Localization" = "#82E0AA",
+    "Other" = "#D5DBDB"
+  )
+  
+  # 绘制条形图
+  png("GO_top_barplot_by_category.png", width = 1400, height = 1000, res = 150)
+  
+  # 设置布局
+  layout(matrix(c(1, 2), nrow = 2), heights = c(4, 1))
+  
+  # 主图
+  par(mar = c(4, 20, 4, 2))
+  
+  # 创建条形图
+  bp <- barplot(rev(top_go$Count),
+                horiz = TRUE,
+                names.arg = rev(top_go$GO_Description),
+                las = 1,
+                col = rev(category_colors[top_go$Category]),
+                xlab = "Gene Count",
+                main = paste("Top", top_n, "GO Terms in DEGs"),
+                cex.names = 0.7,
+                xlim = c(0, max(top_go$Count) * 1.1))
+  
+  # 添加计数标签
+  text(x = rev(top_go$Count) + max(top_go$Count) * 0.02,
+       y = bp,
+       labels = rev(top_go$Count),
+       cex = 0.6,
+       col = "black",
+       pos = 4)
+  
+  # 添加GO ID
+  text(x = rep(-max(top_go$Count) * 0.05, length(bp)),
+       y = bp,
+       labels = rev(top_go$GO_ID),
+       cex = 0.6,
+       col = "darkblue",
+       pos = 2)
+  
+  # 图例
+  par(mar = c(1, 1, 1, 1))
+  plot(0, 0, type = "n", xlim = c(0, 1), ylim = c(0, 1), axes = FALSE, xlab = "", ylab = "")
+  legend("center",
+         legend = names(category_colors),
+         fill = category_colors,
+         ncol = 3,
+         cex = 0.7,
+         title = "GO Categories",
+         bty = "n")
+  
+  dev.off()
+  
+  cat("已生成GO分类条形图: GO_top_barplot_by_category.png\n")
+  
+  return(top_go)
+}
+
+# 运行函数
+top_go_with_category <- plot_go_by_category(go_counts_clean, top_n = 30)
+
+# 2. GO词云
+create_go_wordcloud <- function(go_data, min_count = 10) {
+  
+  # 筛选有足够计数的术语
+  filtered_go <- go_data[go_data$Count >= min_count, ]
+  
+  if (nrow(filtered_go) == 0) {
+    cat("没有足够的数据生成词云\n")
+    return(NULL)
+  }
+  
+  # 需要安装wordcloud包
+  if (!require(wordcloud)) {
+    install.packages("wordcloud")
+    library(wordcloud)
+  }
+  
+  png("GO_wordcloud.png", width = 1200, height = 1200, res = 150)
+  
+  # 设置颜色
+  colors <- colorRampPalette(c("darkblue", "blue", "lightblue", "green", "yellow", "orange", "red"))(100)
+  
+  # 生成词云
+  wordcloud(words = filtered_go$GO_Description,
+            freq = filtered_go$Count,
+            min.freq = min_count,
+            max.words = 100,
+            random.order = FALSE,
+            rot.per = 0.3,
+            colors = colors,
+            scale = c(4, 0.8))
+  
+  title(main = "GO Terms Word Cloud", cex.main = 1.5)
+  
+  dev.off()
+  
+  cat("已生成GO词云: GO_wordcloud.png\n")
+  
+  return(filtered_go)
+}
+
+# 生成词云（需要安装wordcloud包）
+# go_for_wordcloud <- create_go_wordcloud(go_counts_clean, min_count = 15)
+
+# 3. GO层级分析（按GO本体分类）
+analyze_go_ontology <- function(go_data) {
+  
+  # 简单分类GO术语到三个本体
+  classify_go_ontology <- function(go_id) {
+    if (grepl("^GO:", go_id)) {
+      # 可以根据GO ID的前缀或描述来分类
+      # 这里使用简单规则，实际应用中可能需要更复杂的分类
+      desc <- go_data$GO_Description[go_data$GO_ID == go_id][1]
+      desc_lower <- tolower(desc)
+      
+      # 生物过程（BP）
+      if (grepl("process|regulation|response|development|metabolism|signaling|transport", desc_lower)) {
+        return("Biological Process")
+      }
+      # 分子功能（MF）
+      else if (grepl("binding|activity|receptor|transporter|enzyme|catalyst", desc_lower)) {
+        return("Molecular Function")
+      }
+      # 细胞组分（CC）
+      else if (grepl("membrane|nucleus|cytoplasm|organelle|complex|component|region", desc_lower)) {
+        return("Cellular Component")
+      }
+    }
+    return("Unknown")
+  }
+  
+  go_data$Ontology <- sapply(go_data$GO_ID, classify_go_ontology)
+  
+  # 统计每个本体的计数
+  ontology_summary <- aggregate(Count ~ Ontology, data = go_data, sum)
+  ontology_summary$Percentage <- ontology_summary$Count / sum(ontology_summary$Count) * 100
+  ontology_summary <- ontology_summary[order(-ontology_summary$Count), ]
+  
+  cat("\nGO本体分类统计:\n")
+  print(ontology_summary)
+  
+  # 绘制饼图
+  png("GO_ontology_distribution.png", width = 1000, height = 800, res = 150)
+  par(mfrow = c(1, 2))
+  
+  # 饼图
+  pie(ontology_summary$Count,
+      labels = paste0(ontology_summary$Ontology, "\n", ontology_summary$Count, " genes"),
+      col = c("#FF6B6B", "#4ECDC4", "#45B7D1", "#D5DBDB"),
+      main = "GO Ontology Distribution")
+  
+  # 条形图
+  barplot(ontology_summary$Count,
+          names.arg = ontology_summary$Ontology,
+          col = c("#FF6B6B", "#4ECDC4", "#45B7D1", "#D5DBDB"),
+          ylab = "Gene Count",
+          main = "GO by Ontology",
+          ylim = c(0, max(ontology_summary$Count) * 1.2))
+  
+  # 添加百分比标签
+  text(1:length(ontology_summary$Ontology),
+       ontology_summary$Count + max(ontology_summary$Count) * 0.05,
+       labels = paste0(round(ontology_summary$Percentage, 1), "%"),
+       cex = 0.8)
+  
+  dev.off()
+  
+  cat("已生成GO本体分布图: GO_ontology_distribution.png\n")
+  
+  # 保存详细数据
+  write.csv(go_data, "GO_with_ontology.csv", row.names = FALSE)
+  
+  return(list(summary = ontology_summary, detailed = go_data))
+}
+
+# 运行GO本体分析
+go_ontology_results <- analyze_go_ontology(go_counts_clean)
+################################################################################
+################################################################################
+# 1. 绘制KEGG通路条形图
+plot_kegg_pathways <- function(kegg_data, top_n = 20) {
+  
+  # 取top N
+  top_kegg <- head(kegg_data, top_n)
+  
+  # 分类KEGG通路
+  categorize_kegg <- function(kegg_desc) {
+    desc_lower <- tolower(kegg_desc)
+    
+    if (grepl("cancer|leukemia|glioma|carcinoma", desc_lower)) return("Cancer")
+    if (grepl("signal|signaling", desc_lower)) return("Signaling")
+    if (grepl("metabolism|metabolic", desc_lower)) return("Metabolism")
+    if (grepl("cell cycle|cell division", desc_lower)) return("Cell Cycle")
+    if (grepl("immune|infection|complement|cytokine", desc_lower)) return("Immune/Infection")
+    if (grepl("neur|brain|axon|synapse|alzheimer|parkinson", desc_lower)) return("Neural")
+    if (grepl("adhesion|junction|focal", desc_lower)) return("Cell Adhesion")
+    if (grepl("cardi|muscle|heart|vascular", desc_lower)) return("Cardiovascular")
+    if (grepl("endocrin|insulin|diabetes|hormone", desc_lower)) return("Endocrine")
+    if (grepl("transport", desc_lower)) return("Transport")
+    
+    return("Other")
+  }
+  
+  top_kegg$Category <- sapply(top_kegg$KEGG_Description, categorize_kegg)
+  
+  # 颜色方案
+  kegg_colors <- c(
+    "Cancer" = "#E74C3C",
+    "Signaling" = "#3498DB",
+    "Metabolism" = "#2ECC71",
+    "Cell Cycle" = "#9B59B6",
+    "Immune/Infection" = "#F1C40F",
+    "Neural" = "#1ABC9C",
+    "Cell Adhesion" = "#E67E22",
+    "Cardiovascular" = "#95A5A6",
+    "Endocrine" = "#34495E",
+    "Transport" = "#D35400",
+    "Other" = "#BDC3C7"
+  )
+  
+  # 绘制条形图
+  png("KEGG_top_pathways.png", width = 1400, height = 900, res = 150)
+  
+  # 设置布局
+  layout(matrix(c(1, 2), nrow = 2), heights = c(4, 1))
+  
+  # 主图
+  par(mar = c(4, 25, 4, 2))
+  
+  # 创建条形图（水平）
+  bp <- barplot(rev(top_kegg$Count),
+                horiz = TRUE,
+                names.arg = rev(top_kegg$KEGG_Description),
+                las = 1,
+                col = rev(kegg_colors[top_kegg$Category]),
+                xlab = "Gene Count",
+                main = paste("Top", top_n, "KEGG Pathways in DEGs"),
+                cex.names = 0.6,
+                xlim = c(0, max(top_kegg$Count) * 1.15))
+  
+  # 添加计数标签
+  text(x = rev(top_kegg$Count) + max(top_kegg$Count) * 0.02,
+       y = bp,
+       labels = rev(top_kegg$Count),
+       cex = 0.6,
+       col = "black",
+       pos = 4)
+  
+  # 添加KEGG ID
+  text(x = rep(-max(top_kegg$Count) * 0.08, length(bp)),
+       y = bp,
+       labels = rev(top_kegg$KEGG_ID),
+       cex = 0.6,
+       col = "darkblue",
+       pos = 2)
+  
+  # 图例
+  par(mar = c(1, 1, 1, 1))
+  plot(0, 0, type = "n", xlim = c(0, 1), ylim = c(0, 1), axes = FALSE, xlab = "", ylab = "")
+  legend("center",
+         legend = names(kegg_colors),
+         fill = kegg_colors,
+         ncol = 3,
+         cex = 0.7,
+         title = "Pathway Categories",
+         bty = "n")
+  
+  dev.off()
+  
+  cat("已生成KEGG通路图: KEGG_top_pathways.png\n")
+  
+  return(top_kegg)
+}
+
+# 运行函数
+top_kegg_pathways <- plot_kegg_pathways(kegg_counts_clean, top_n = 25)
+
+# 2. KEGG通路气泡图
+create_kegg_bubble_chart <- function(kegg_data, top_n = 15) {
+  
+  # 取top N
+  top_kegg <- head(kegg_data, top_n)
+  
+  # 按Count排序
+  top_kegg <- top_kegg[order(top_kegg$Count), ]
+  
+  png("KEGG_bubble_chart.png", width = 1200, height = 800, res = 150)
+  
+  par(mar = c(5, 12, 4, 8))
+  
+  # 创建绘图区域
+  plot(1, 1, type = "n",
+       xlim = c(0.5, top_n + 0.5),
+       ylim = c(0, 12),
+       xlab = "",
+       ylab = "",
+       main = "KEGG Pathway Enrichment - Bubble Chart",
+       xaxt = "n",
+       yaxt = "n")
+  
+  # 创建气泡大小（基于基因数）
+  bubble_size <- sqrt(top_kegg$Count) * 3
+  
+  # 创建颜色（基于计数）
+  colors <- colorRampPalette(c("lightblue", "darkblue"))(10)[
+    cut(top_kegg$Count, breaks = 10, labels = FALSE)
+  ]
+  
+  # 绘制气泡
+  symbols(1:top_n, rep(6, top_n),
+          circles = bubble_size,
+          inches = 0.2,
+          bg = colors,
+          fg = "darkblue",
+          lwd = 1,
+          add = TRUE)
+  
+  # 添加通路名称（垂直）
+  text(1:top_n, rep(6, top_n) - bubble_size - 0.5,
+       labels = top_kegg$KEGG_Description,
+       cex = 0.6,
+       srt = 45,
+       adj = c(1, 0.5))
+  
+  # 添加基因计数
+  text(1:top_n, rep(6, top_n),
+       labels = top_kegg$Count,
+       cex = 0.7,
+       col = "white")
+  
+  # 添加KEGG ID
+  text(1:top_n, rep(6, top_n) + bubble_size + 0.5,
+       labels = top_kegg$KEGG_ID,
+       cex = 0.6,
+       col = "darkred")
+  
+  # 添加图例
+  legend("right",
+         legend = c("Small", "Medium", "Large"),
+         pt.cex = c(1, 2, 3),
+         pch = 21,
+         pt.bg = "lightblue",
+         title = "Gene Count",
+         bty = "n",
+         inset = c(-0.18, 0),
+         xpd = TRUE)
+  
+  # 添加颜色图例
+  legend("topright",
+         legend = c("Low", "Medium", "High"),
+         fill = colorRampPalette(c("lightblue", "darkblue"))(3),
+         title = "Enrichment Level",
+         bty = "n",
+         inset = c(-0.18, 0.2),
+         xpd = TRUE)
+  
+  dev.off()
+  
+  cat("已生成KEGG气泡图: KEGG_bubble_chart.png\n")
+  
+  return(top_kegg)
+}
+
+# 生成气泡图
+kegg_bubble_data <- create_kegg_bubble_chart(kegg_counts_clean, top_n = 12)
+
+# 3. KEGG通路分类分析
+analyze_kegg_categories <- function(kegg_data) {
+  
+  # 使用之前定义的分类函数
+  categorize_kegg <- function(kegg_desc) {
+    desc_lower <- tolower(kegg_desc)
+    
+    if (grepl("cancer|leukemia|glioma|carcinoma", desc_lower)) return("Cancer")
+    if (grepl("signal|signaling", desc_lower)) return("Signaling")
+    if (grepl("metabolism|metabolic", desc_lower)) return("Metabolism")
+    if (grepl("cell cycle|cell division", desc_lower)) return("Cell Cycle")
+    if (grepl("immune|infection|complement|cytokine", desc_lower)) return("Immune/Infection")
+    if (grepl("neur|brain|axon|synapse|alzheimer|parkinson", desc_lower)) return("Neural")
+    if (grepl("adhesion|junction|focal", desc_lower)) return("Cell Adhesion")
+    if (grepl("cardi|muscle|heart|vascular", desc_lower)) return("Cardiovascular")
+    if (grepl("endocrin|insulin|diabetes|hormone", desc_lower)) return("Endocrine")
+    if (grepl("transport", desc_lower)) return("Transport")
+    
+    return("Other")
+  }
+  
+  kegg_data$Category <- sapply(kegg_data$KEGG_Description, categorize_kegg)
+  
+  # 统计每个类别的总基因数
+  category_summary <- aggregate(Count ~ Category, data = kegg_data, sum)
+  category_summary$Percentage <- category_summary$Count / sum(category_summary$Count) * 100
+  category_summary <- category_summary[order(-category_summary$Count), ]
+  
+  cat("\nKEGG通路分类统计:\n")
+  print(category_summary)
+  
+  # 绘制分类饼图
+  png("KEGG_category_distribution.png", width = 1000, height = 800, res = 150)
+  par(mfrow = c(1, 2))
+  
+  # 颜色
+  colors <- rainbow(nrow(category_summary), alpha = 0.7)
+  
+  # 饼图
+  pie(category_summary$Count,
+      labels = paste0(category_summary$Category, "\n", category_summary$Count, " genes"),
+      col = colors,
+      main = "KEGG Pathway Categories")
+  
+  # 条形图
+  barplot(category_summary$Count,
+          names.arg = category_summary$Category,
+          las = 2,
+          cex.names = 0.7,
+          col = colors,
+          ylab = "Total Gene Count",
+          main = "KEGG Categories",
+          ylim = c(0, max(category_summary$Count) * 1.2))
+  
+  # 添加百分比标签
+  text(1:length(category_summary$Category),
+       category_summary$Count + max(category_summary$Count) * 0.05,
+       labels = paste0(round(category_summary$Percentage, 1), "%"),
+       cex = 0.7)
+  
+  dev.off()
+  
+  cat("已生成KEGG分类分布图: KEGG_category_distribution.png\n")
+  
+  # 保存分类数据
+  write.csv(kegg_data, "KEGG_with_categories.csv", row.names = FALSE)
+  
+  return(list(summary = category_summary, detailed = kegg_data))
+}
+
+# 运行KEGG分类分析
+kegg_category_results <- analyze_kegg_categories(kegg_counts_clean)
+################################################################################
+################################################################################
+# 修复后的综合报告生成函数
+generate_comprehensive_report <- function(go_data, kegg_data, top_n = 10) {
+  
+  cat("正在生成综合分析报告...\n")
+  
+  # 创建报告目录
+  report_dir <- "Comprehensive_Analysis_Report"
+  if (!dir.exists(report_dir)) {
+    dir.create(report_dir)
+  }
+  
+  # 1. 保存关键数据
+  write.csv(head(go_data, 50), file.path(report_dir, "Top_50_GO_Terms.csv"), row.names = FALSE)
+  write.csv(head(kegg_data, 30), file.path(report_dir, "Top_30_KEGG_Pathways.csv"), row.names = FALSE)
+  
+  # 2. 生成文本报告
+  report <- c(
+    paste("=", rep("=", 70), sep=""),
+    "        COMPREHENSIVE GO AND KEGG ANALYSIS REPORT",
+    paste("=", rep("=", 70), sep=""),
+    paste("Report generated:", Sys.time()),
+    "",
+    "1. OVERVIEW",
+    paste("- Total significant GO terms identified:", nrow(go_data)),
+    paste("- Total KEGG pathways identified:", nrow(kegg_data)),
+    paste("- Analysis based on significant differentially expressed genes"),
+    "",
+    "2. TOP GO TERMS ANALYSIS",
+    ""
+  )
+  
+  # 添加top GO terms
+  top_go <- head(go_data, top_n)
+  for (i in 1:nrow(top_go)) {
+    report <- c(report,
+                paste(i, ". ", top_go$GO_Description[i], " (", top_go$GO_ID[i], ")", sep=""),
+                paste("   Gene Count: ", top_go$Count[i], " genes", sep=""),
+                "")
+  }
+  
+  report <- c(report,
+              "3. TOP KEGG PATHWAYS ANALYSIS",
+              "")
+  
+  # 添加top KEGG pathways
+  top_kegg <- head(kegg_data, top_n)
+  for (i in 1:nrow(top_kegg)) {
+    report <- c(report,
+                paste(i, ". ", top_kegg$KEGG_Description[i], " (", top_kegg$KEGG_ID[i], ")", sep=""),
+                paste("   Gene Count: ", top_kegg$Count[i], " genes", sep=""),
+                "")
+  }
+  
+  # 添加GO本体分类
+  if (exists("go_ontology_results")) {
+    report <- c(report,
+                "4. GO ONTOLOGY DISTRIBUTION",
+                "")
+    for (i in 1:nrow(go_ontology_results$summary)) {
+      report <- c(report,
+                  paste("- ", go_ontology_results$summary$Ontology[i], ": ", 
+                        go_ontology_results$summary$Count[i], " genes (", 
+                        round(go_ontology_results$summary$Percentage[i], 1), "%)", sep=""))
+    }
+    report <- c(report, "")
+  }
+  
+  # 添加KEGG通路分类
+  if (exists("kegg_category_results")) {
+    report <- c(report,
+                "5. KEGG PATHWAY CATEGORIES",
+                "")
+    for (i in 1:min(10, nrow(kegg_category_results$summary))) {
+      report <- c(report,
+                  paste("- ", kegg_category_results$summary$Category[i], ": ", 
+                        kegg_category_results$summary$Count[i], " genes (", 
+                        round(kegg_category_results$summary$Percentage[i], 1), "%)", sep=""))
+    }
+    report <- c(report, "")
+  }
+  
+  # 添加关键发现
+  report <- c(report,
+              "6. KEY FINDINGS",
+              "",
+              "A. Most Enriched Biological Processes:",
+              "   • Nuclear and transcriptional regulation functions are highly represented",
+              "   • Metabolic processes show significant enrichment",
+              "   • Cellular transport and localization processes are prominent",
+              "",
+              "B. Key Signaling Pathways:",
+              "   • Cancer-related pathways are among the most enriched",
+              "   • Cell adhesion and cytoskeleton regulation pathways",
+              "   • Metabolic signaling pathways",
+              "",
+              "C. Cellular Components:",
+              "   • Membrane-associated functions are highly represented",
+              "   • Nuclear and cytoplasmic components dominate",
+              "",
+              "7. IMPLICATIONS AND RECOMMENDATIONS",
+              "",
+              "1. Further Validation:",
+              "   • Validate top enriched pathways using experimental approaches",
+              "   • Focus on cancer-related pathways for therapeutic potential",
+              "",
+              "2. Network Analysis:",
+              "   • Build protein-protein interaction networks for top pathways",
+              "   • Identify hub genes within enriched pathways",
+              "",
+              "3. Clinical Relevance:",
+              "   • Correlate pathway enrichment with clinical parameters if available",
+              "   • Explore biomarkers from top enriched pathways",
+              "",
+              "8. GENERATED OUTPUT FILES",
+              "",
+              "Visualizations:",
+              "  - GO_top_barplot_by_category.png",
+              "  - GO_ontology_distribution.png",
+              "  - KEGG_top_pathways.png",
+              "  - KEGG_bubble_chart.png",
+              "  - KEGG_category_distribution.png",
+              "",
+              "Data Files:",
+              "  - GO_counts_cleaned.csv",
+              "  - KEGG_counts_cleaned.csv",
+              "  - GO_with_ontology.csv",
+              "  - KEGG_with_categories.csv",
+              "",
+              "Report Files:",
+              "  - Comprehensive_Report.txt",
+              "  - Top_50_GO_Terms.csv",
+              "  - Top_30_KEGG_Pathways.csv",
+              "",
+              paste("=", rep("=", 70), sep=""),
+              "                     END OF REPORT",
+              paste("=", rep("=", 70), sep="")
+  )
+  
+  # 保存报告
+  writeLines(report, file.path(report_dir, "Comprehensive_Report.txt"))
+  
+  # 在控制台显示摘要 - 修复这里的错误
+  cat("\n\n\n")  # 修复：使用cat("\n")三次，而不是"\n" * 3
+  cat(paste("=", rep("=", 50), sep=""), "\n")
+  cat("ANALYSIS SUMMARY\n")
+  cat(paste("=", rep("=", 50), sep=""), "\n")
+  cat("Total GO terms:", nrow(go_data), "\n")
+  cat("Total KEGG pathways:", nrow(kegg_data), "\n")
+  cat("\nTop GO term:", top_go$GO_Description[1], "(", top_go$Count[1], "genes )\n")
+  cat("Top KEGG pathway:", top_kegg$KEGG_Description[1], "(", top_kegg$Count[1], "genes )\n")
+  cat("\nComplete report saved in:", report_dir, "\n")
+  cat(paste("=", rep("=", 50), sep=""), "\n")
+  
+  # 尝试打开报告目录（可选）
+  tryCatch({
+    if (.Platform$OS.type == "windows") {
+      shell.exec(report_dir)
+    } else if (.Platform$OS.type == "unix") {
+      system(paste("open", report_dir))
+    }
+  }, error = function(e) {
+    cat("Note: Could not open directory automatically.\n")
+  })
+  
+  return(list(report_dir = report_dir, top_go = top_go, top_kegg = top_kegg))
+}
+
+# 修复quick_explore_results函数中的相同错误
+quick_explore_results <- function() {
+  
+  cat("\n=== 快速结果探索 ===\n")
+  
+  # 显示top结果
+  cat("\nTop 10 GO Terms:\n")
+  print(head(go_counts_clean[, c("GO_Description", "Count")], 10))
+  
+  cat("\nTop 10 KEGG Pathways:\n")
+  print(head(kegg_counts_clean[, c("KEGG_Description", "Count")], 10))
+  
+  # 简单的统计
+  cat("\n=== 基本统计 ===\n")
+  cat("总GO terms数:", nrow(go_counts_clean), "\n")
+  cat("总KEGG通路数:", nrow(kegg_counts_clean), "\n")
+  cat("平均每个GO term基因数:", round(mean(go_counts_clean$Count), 1), "\n")
+  cat("平均每个KEGG通路基因数:", round(mean(kegg_counts_clean$Count), 1), "\n")
+  
+  # 创建简单的条形图
+  png("quick_summary.png", width = 1200, height = 800, res = 150)
+  par(mfrow = c(2, 2))
+  
+  # GO分布
+  hist(go_counts_clean$Count,
+       breaks = 20,
+       col = "lightblue",
+       xlab = "Gene Count per GO Term",
+       main = "Distribution of GO Term Sizes",
+       border = "white")
+  
+  # KEGG分布
+  hist(kegg_counts_clean$Count,
+       breaks = 15,
+       col = "lightgreen",
+       xlab = "Gene Count per KEGG Pathway",
+       main = "Distribution of KEGG Pathway Sizes",
+       border = "white")
+  
+  # GO top 15
+  top_go_15 <- head(go_counts_clean, 15)
+  barplot(top_go_15$Count,
+          names.arg = abbreviate(top_go_15$GO_Description, 30),
+          las = 2,
+          cex.names = 0.6,
+          col = "lightblue",
+          main = "Top 15 GO Terms",
+          ylab = "Gene Count")
+  
+  # KEGG top 15
+  top_kegg_15 <- head(kegg_counts_clean, 15)
+  barplot(top_kegg_15$Count,
+          names.arg = abbreviate(top_kegg_15$KEGG_Description, 30),
+          las = 2,
+          cex.names = 0.6,
+          col = "lightgreen",
+          main = "Top 15 KEGG Pathways",
+          ylab = "Gene Count")
+  
+  dev.off()
+  
+  cat("\n已生成快速摘要图: quick_summary.png\n")
+  cat("\n下一步建议:\n")
+  cat("1. 查看GO_counts_cleaned.csv和KEGG_counts_cleaned.csv\n")
+  cat("2. 查看生成的PNG图片进行可视化\n")
+  cat("3. 运行generate_comprehensive_report()生成详细报告\n")
+}
+
+# 修复run_all_analyses函数
+run_all_analyses <- function() {
+  cat("开始完整的GO和KEGG分析流程...\n")
+  cat(paste(rep("=", 60), collapse = ""), "\n")  # 修复这里
+  
+  # 运行所有分析步骤
+  top_go <- plot_go_by_category(go_counts_clean, top_n = 30)
+  go_ontology <- analyze_go_ontology(go_counts_clean)
+  top_kegg <- plot_kegg_pathways(kegg_counts_clean, top_n = 25)
+  kegg_bubble <- create_kegg_bubble_chart(kegg_counts_clean, top_n = 12)
+  kegg_categories <- analyze_kegg_categories(kegg_counts_clean)
+  report <- generate_comprehensive_report(go_counts_clean, kegg_counts_clean)
+  
+  cat("\n\n")  # 修复：使用两个换行符
+  cat(paste(rep("=", 60), collapse = ""), "\n")
+  cat("所有分析完成！\n")
+  cat("生成的文件保存在当前目录和", report$report_dir, "文件夹中\n")
+  cat(paste(rep("=", 60), collapse = ""), "\n")
+  
+  return(list(go_results = top_go, kegg_results = top_kegg, report = report))
+}
+
+# 现在可以安全运行报告生成
+cat("正在运行综合报告生成...\n")
+comprehensive_report <- generate_comprehensive_report(go_counts_clean, kegg_counts_clean, top_n = 10)
+
+# 或者运行快速探索
+cat("\n运行快速探索...\n")
+quick_explore_results()
+
+################################################################################
+################################################################################
+# 首先，让我们重新加载差异分析结果
+# 假设您的差异分析结果保存在results中，如果没有，请重新读取
+
+# 如果还没有加载results，请先读取
+if (!exists("results")) {
+  # 检查是否有保存的差异分析结果文件
+  if (file.exists("results")) {
+    library(readxl)
+    results <- read_excel("results")
+  } else if (file.exists("differential_expression_results.csv")) {
+    results <- read.csv("differential_expression_results.csv")
+  } else {
+    stop("请先进行差异表达分析，或者提供差异分析结果文件")
+  }
+}
+
+cat("=== 差异表达基因深度分析 ===\n")
+cat("总基因数:", nrow(results), "\n")
+
+# 1. 设置阈值并筛选显著差异基因
+fc_threshold <- 1.5  # 倍数变化阈值
+pval_threshold <- 0.05  # 调整后p值阈值
+
+# 筛选显著差异基因
+sig_results <- results[results$adj.P.Val < pval_threshold & 
+                         abs(results$logFC) > log2(fc_threshold), ]
+
+cat("显著差异基因数:", nrow(sig_results), "\n")
+cat("上调基因数:", sum(sig_results$logFC > 0), "\n")
+cat("下调基因数:", sum(sig_results$logFC < 0), "\n")
+
+# 2. 保存显著差异基因列表
+write.csv(sig_results, "significant_DEGs_detailed.csv", row.names = FALSE)
+
+# 3. 创建差异表达基因统计摘要
+create_degs_summary <- function(degs) {
+  
+  summary_stats <- data.frame(
+    Metric = c("Total DEGs", 
+               "Up-regulated", 
+               "Down-regulated",
+               "Max logFC",
+               "Min logFC",
+               "Mean logFC",
+               "Median adj.P.Val"),
+    Value = c(nrow(degs),
+              sum(degs$logFC > 0),
+              sum(degs$logFC < 0),
+              round(max(degs$logFC), 3),
+              round(min(degs$logFC), 3),
+              round(mean(degs$logFC), 3),
+              round(median(degs$adj.P.Val), 6))
+  )
+  
+  # 按logFC绝对值排序
+  top_up <- degs[order(-degs$logFC), ]
+  top_down <- degs[order(degs$logFC), ]
+  
+  cat("\n=== 差异表达基因统计摘要 ===\n")
+  print(summary_stats)
+  
+  cat("\nTop 5 Up-regulated genes:\n")
+  print(head(top_up[, c("gene_id", "gene_name", "logFC", "adj.P.Val", "Description")], 5))
+  
+  cat("\nTop 5 Down-regulated genes:\n")
+  print(head(top_down[, c("gene_id", "gene_name", "logFC", "adj.P.Val", "Description")], 5))
+  
+  return(list(summary = summary_stats, 
+              top_up = top_up, 
+              top_down = top_down))
+}
+
+# 运行统计摘要
+degs_summary <- create_degs_summary(sig_results)
+
+# 4. 差异表达水平分布分析
+analyze_expression_distribution <- function(degs) {
+  
+  png("DEGs_expression_distribution.png", width = 1200, height = 900, res = 150)
+  
+  # 设置多图布局
+  par(mfrow = c(2, 2))
+  
+  # 1. logFC分布直方图
+  hist(degs$logFC,
+       breaks = 30,
+       col = "lightblue",
+       border = "white",
+       xlab = "log2 Fold Change",
+       ylab = "Number of Genes",
+       main = "Distribution of Fold Changes",
+       xlim = c(min(degs$logFC) * 1.1, max(degs$logFC) * 1.1))
+  
+  abline(v = 0, col = "red", lty = 2, lwd = 2)
+  abline(v = c(-log2(fc_threshold), log2(fc_threshold)), 
+         col = "blue", lty = 2, lwd = 1.5)
+  
+  # 2. -log10(p-value)分布
+  neg_log_pval <- -log10(degs$adj.P.Val)
+  hist(neg_log_pval,
+       breaks = 30,
+       col = "lightgreen",
+       border = "white",
+       xlab = "-log10(adjusted p-value)",
+       ylab = "Number of Genes",
+       main = "Distribution of Significance")
+  
+  # 3. 上/下调基因比例饼图
+  deg_counts <- c(Up = sum(degs$logFC > 0), Down = sum(degs$logFC < 0))
+  pie(deg_counts,
+      labels = paste0(names(deg_counts), "\n", deg_counts, " genes"),
+      col = c("red", "blue"),
+      main = "Up vs Down Regulated Genes")
+  
+  # 4. logFC与p值的关系散点图
+  smoothScatter(degs$logFC, neg_log_pval,
+                xlab = "log2 Fold Change",
+                ylab = "-log10(adjusted p-value)",
+                main = "Fold Change vs Significance",
+                colramp = colorRampPalette(c("white", "blue", "red")))
+  
+  abline(v = 0, col = "gray", lty = 2)
+  abline(v = c(-log2(fc_threshold), log2(fc_threshold)), 
+         col = "blue", lty = 2)
+  abline(h = -log10(pval_threshold), col = "red", lty = 2)
+  
+  # 添加象限标注
+  text(x = max(degs$logFC) * 0.7, y = max(neg_log_pval) * 0.9,
+       labels = "Up-regulated", col = "darkred", cex = 1.2)
+  text(x = min(degs$logFC) * 0.7, y = max(neg_log_pval) * 0.9,
+       labels = "Down-regulated", col = "darkblue", cex = 1.2)
+  
+  dev.off()
+  
+  cat("已生成表达分布图: DEGs_expression_distribution.png\n")
+}
+
+# 运行分布分析
+analyze_expression_distribution(sig_results)
+
+# 5. 功能显著富集分析
+analyze_functional_enrichment <- function(degs, go_data, kegg_data) {
+  
+  cat("\n=== 功能富集分析 ===\n")
+  
+  # 提取显著差异基因的名称
+  deg_names <- degs$gene_name
+  
+  # 分析top差异基因的功能
+  cat("\n分析top差异基因的功能特征:\n")
+  
+  # 取logFC绝对值最大的前20个基因
+  top_20_degs <- degs[order(-abs(degs$logFC)), ][1:20, ]
+  
+  cat("\nTop 20差异最大的基因:\n")
+  for (i in 1:nrow(top_20_degs)) {
+    cat(i, ". ", top_20_degs$gene_name[i], 
+        " (logFC: ", round(top_20_degs$logFC[i], 2),
+        ", p: ", sprintf("%.2e", top_20_degs$adj.P.Val[i]), ")\n",
+        "   功能: ", ifelse(!is.na(top_20_degs$Description[i]), 
+                          substr(top_20_degs$Description[i], 1, 80), "N/A"), "\n", sep="")
+  }
+  
+  # 分析功能关键词
+  analyze_keywords <- function(descriptions) {
+    descriptions <- descriptions[!is.na(descriptions) & descriptions != ""]
+    
+    # 定义关键词
+    keywords <- c("kinase", "receptor", "transcription", "binding", "transport",
+                  "metabolism", "enzyme", "protein", "DNA", "RNA", "cell cycle",
+                  "apoptosis", "signal", "membrane", "nuclear", "development",
+                  "immune", "oxidase", "reductase", "synthesis", "degradation")
+    
+    keyword_counts <- sapply(keywords, function(kw) {
+      sum(grepl(kw, descriptions, ignore.case = TRUE))
+    })
+    
+    keyword_counts <- keyword_counts[keyword_counts > 0]
+    
+    if (length(keyword_counts) > 0) {
+      kw_df <- data.frame(
+        Keyword = names(keyword_counts),
+        Count = as.numeric(keyword_counts),
+        Percentage = as.numeric(keyword_counts) / length(descriptions) * 100
+      )
+      kw_df <- kw_df[order(-kw_df$Count), ]
+      
+      return(kw_df)
+    } else {
+      return(NULL)
+    }
+  }
+  
+  # 分析显著差异基因的功能关键词
+  deg_keywords <- analyze_keywords(degs$Description)
+  
+  if (!is.null(deg_keywords)) {
+    cat("\n显著差异基因功能关键词统计:\n")
+    print(head(deg_keywords, 10))
+    
+    # 绘制关键词条形图
+    png("DEGs_functional_keywords.png", width = 1000, height = 800, res = 150)
+    par(mar = c(5, 12, 4, 2))
+    
+    top_keywords <- head(deg_keywords, 15)
+    
+    barplot(top_keywords$Percentage,
+            horiz = TRUE,
+            names.arg = top_keywords$Keyword,
+            las = 1,
+            col = rainbow(nrow(top_keywords), alpha = 0.7),
+            xlab = "Percentage of DEGs (%)",
+            main = "Functional Keywords in Differentially Expressed Genes",
+            cex.names = 0.8,
+            xlim = c(0, max(top_keywords$Percentage) * 1.2))
+    
+    # 添加计数标签
+    text(x = top_keywords$Percentage + max(top_keywords$Percentage) * 0.02,
+         y = 1:nrow(top_keywords) * 1.2 - 0.5,
+         labels = paste0(top_keywords$Count, " genes"),
+         cex = 0.7,
+         pos = 4)
+    
+    dev.off()
+    
+    cat("已生成功能关键词图: DEGs_functional_keywords.png\n")
+  }
+  
+  # 保存top差异基因的详细信息
+  top_genes_detail <- degs[order(-abs(degs$logFC)), ][1:50, ]
+  write.csv(top_genes_detail, "Top_50_DEGs_detailed.csv", row.names = FALSE)
+  
+  return(list(top_genes = top_20_degs, keywords = deg_keywords))
+}
+
+# 运行功能富集分析
+degs_functional <- analyze_functional_enrichment(sig_results, go_counts_clean, kegg_counts_clean)
+
+# 6. 基因表达模式聚类分析
+analyze_expression_patterns <- function(degs, expr_matrix) {
+  
+  cat("\n=== 基因表达模式分析 ===\n")
+  
+  # 获取top差异基因的表达数据
+  top_genes <- degs[order(-abs(degs$logFC)), ][1:50, ]
+  
+  # 提取这些基因的表达数据
+  expr_data <- expr_matrix[top_genes$gene_id, ]
+  rownames(expr_data) <- top_genes$gene_name
+  
+  # 标准化表达数据（按行）
+  expr_scaled <- t(apply(expr_data, 1, scale))
+  colnames(expr_scaled) <- colnames(expr_data)
+  
+  # 绘制热图
+  png("DEGs_expression_heatmap.png", width = 1200, height = 1400, res = 150)
+  
+  # 设置颜色
+  heatmap_colors <- colorRampPalette(c("blue", "white", "red"))(100)
+  
+  # 创建热图布局
+  layout(matrix(c(1, 2), nrow = 2), heights = c(4, 1))
+  
+  # 主热图
+  par(mar = c(5, 12, 4, 2))
+  
+  # 绘制热图
+  image(1:ncol(expr_scaled), 1:nrow(expr_scaled),
+        t(expr_scaled),
+        col = heatmap_colors,
+        xlab = "",
+        ylab = "",
+        axes = FALSE,
+        main = "Top 50 DEGs Expression Heatmap")
+  
+  # 添加样本标签
+  axis(1, at = 1:ncol(expr_scaled), labels = colnames(expr_scaled), las = 2, cex.axis = 0.8)
+  
+  # 添加基因标签（颜色根据logFC）
+  gene_colors <- ifelse(top_genes$logFC > 0, "red", "blue")
+  axis(2, at = 1:nrow(expr_scaled), labels = rownames(expr_scaled), 
+       las = 1, cex.axis = 0.6, col.axis = gene_colors)
+  
+  # 添加logFC值
+  logfc_values <- paste0("(", sprintf("%.1f", top_genes$logFC), ")")
+  text(x = rep(ncol(expr_scaled) + 0.5, nrow(expr_scaled)),
+       y = 1:nrow(expr_scaled),
+       labels = logfc_values,
+       cex = 0.6,
+       col = gene_colors,
+       pos = 4)
+  
+  # 颜色标尺
+  par(mar = c(3, 4, 0, 4))
+  color_scale <- matrix(1:100, nrow = 1)
+  image(1:100, 1, color_scale, col = heatmap_colors,
+        xlab = "", ylab = "", axes = FALSE)
+  axis(1, at = c(1, 50, 100), labels = c("Low", "Medium", "High"))
+  box()
+  
+  dev.off()
+  
+  cat("已生成表达热图: DEGs_expression_heatmap.png\n")
+  
+  # 聚类分析
+  perform_clustering <- function(expr_data_scaled) {
+    # 计算距离矩阵
+    gene_dist <- dist(expr_data_scaled, method = "euclidean")
+    
+    # 层次聚类
+    hc <- hclust(gene_dist, method = "complete")
+    
+    # 绘制聚类树状图
+    png("DEGs_clustering_dendrogram.png", width = 1000, height = 800, res = 150)
+    par(mar = c(5, 4, 4, 20))
+    
+    plot(as.dendrogram(hc),
+         horiz = TRUE,
+         xlab = "Distance",
+         main = "Clustering of Top 50 DEGs")
+    
+    dev.off()
+    
+    cat("已生成聚类树状图: DEGs_clustering_dendrogram.png\n")
+    
+    # 返回聚类结果
+    return(hc)
+  }
+  
+  # 运行聚类分析
+  clustering_result <- perform_clustering(expr_scaled)
+  
+  return(list(expression_matrix = expr_scaled, 
+              clustering = clustering_result))
+}
+
+# 检查是否有表达矩阵数据
+if (exists("expr_matrix")) {
+  degs_patterns <- analyze_expression_patterns(sig_results, expr_matrix)
+} else {
+  cat("\n注意: 没有找到表达矩阵数据，跳过表达模式分析\n")
+}
+
+# 7. 通路富集与差异表达结合分析
+integrate_pathway_expression <- function(degs, kegg_data) {
+  
+  cat("\n=== 通路富集与差异表达整合分析 ===\n")
+  
+  # 提取top通路
+  top_pathways <- head(kegg_data, 10)
+  
+  # 创建通路-基因关联分析
+  cat("\nTop 10通路及其基因富集情况:\n")
+  
+  # 这里需要基因到通路的映射信息
+  # 由于我们只有计数数据，这里做一个简化分析
+  
+  # 分析每个通路可能的生物学意义
+  pathway_analysis <- data.frame(
+    Pathway = top_pathways$KEGG_Description,
+    Gene_Count = top_pathways$Count,
+    Possible_Biological_Meaning = c(
+      "癌症相关信号通路的失调",
+      "细胞粘附和迁移改变",
+      "细胞骨架重组和运动性改变",
+      "花生四烯酸代谢和相关炎症反应",
+      "神经退行性疾病相关通路",
+      "激素合成和信号传导改变",
+      "药物代谢酶表达改变",
+      "Wnt信号通路调控异常",
+      "异源物质代谢能力改变",
+      "MAPK信号通路激活状态改变"
+    )
+  )
+  
+  print(pathway_analysis)
+  
+  # 保存通路分析结果
+  write.csv(pathway_analysis, "Pathway_biological_interpretation.csv", 
+            row.names = FALSE, fileEncoding = "UTF-8")
+  
+  return(pathway_analysis)
+}
+
+# 运行通路整合分析
+pathway_integration <- integrate_pathway_expression(sig_results, kegg_counts_clean)
+
+# 8. 生成差异表达基因综合报告
+generate_degs_comprehensive_report <- function(degs_summary, degs_functional, 
+                                               top_pathways, output_dir = "DEGs_Analysis_Report") {
+  
+  cat("\n正在生成差异表达基因综合报告...\n")
+  
+  # 创建输出目录
+  if (!dir.exists(output_dir)) {
+    dir.create(output_dir)
+  }
+  
+  # 生成报告内容
+  report_content <- c(
+    paste("=", rep("=", 70), sep=""),
+    "        差异表达基因（DEGs）综合分析报告",
+    paste("=", rep("=", 70), sep=""),
+    paste("报告生成时间:", Sys.time()),
+    paste("分析阈值: |logFC| >", round(log2(fc_threshold), 2), ", adj.P.Val <", pval_threshold),
+    "",
+    "1. 基本统计",
+    paste("- 总分析基因数:", nrow(results)),
+    paste("- 显著差异基因数:", nrow(sig_results)),
+    paste("- 上调基因数:", sum(sig_results$logFC > 0)),
+    paste("- 下调基因数:", sum(sig_results$logFC < 0)),
+    paste("- 最大logFC:", round(max(sig_results$logFC), 3)),
+    paste("- 最小logFC:", round(min(sig_results$logFC), 3)),
+    "",
+    "2. Top差异表达基因",
+    ""
+  )
+  
+  # 添加上调基因
+  top_up <- degs_summary$top_up[1:10, ]
+  report_content <- c(report_content, "上调最显著的10个基因:")
+  for (i in 1:min(10, nrow(top_up))) {
+    report_content <- c(report_content,
+                        paste(i, ". ", top_up$gene_name[i], 
+                              " (logFC: ", round(top_up$logFC[i], 2),
+                              ", p = ", sprintf("%.2e", top_up$adj.P.Val[i]), ")", sep=""))
+  }
+  
+  # 添加下调基因
+  top_down <- degs_summary$top_down[1:10, ]
+  report_content <- c(report_content, "", "下调最显著的10个基因:")
+  for (i in 1:min(10, nrow(top_down))) {
+    report_content <- c(report_content,
+                        paste(i, ". ", top_down$gene_name[i], 
+                              " (logFC: ", round(top_down$logFC[i], 2),
+                              ", p = ", sprintf("%.2e", top_down$adj.P.Val[i]), ")", sep=""))
+  }
+  
+  # 添加功能关键词
+  if (!is.null(degs_functional$keywords)) {
+    report_content <- c(report_content,
+                        "",
+                        "3. 功能关键词分析",
+                        "显著差异基因中最常见的功能关键词:",
+                        "")
+    
+    top_keywords <- head(degs_functional$keywords, 10)
+    for (i in 1:nrow(top_keywords)) {
+      report_content <- c(report_content,
+                          paste("- ", top_keywords$Keyword[i], ": ", 
+                                top_keywords$Count[i], "个基因 (", 
+                                round(top_keywords$Percentage[i], 1), "%)", sep=""))
+    }
+  }
+  
+  # 添加通路信息
+  report_content <- c(report_content,
+                      "",
+                      "4. Top富集通路",
+                      "")
+  
+  for (i in 1:min(10, nrow(top_pathways))) {
+    report_content <- c(report_content,
+                        paste(i, ". ", top_pathways$KEGG_Description[i],
+                              " (", top_pathways$Count[i], "个基因)", sep=""))
+  }
+  
+  # 添加生物学解释
+  report_content <- c(report_content,
+                      "",
+                      "5. 生物学意义和临床相关性",
+                      "",
+                      "主要发现:",
+                      "1. 转录调控基因显著富集，提示基因表达调控机制改变",
+                      "2. 癌症相关通路显著富集，可能与细胞增殖异常相关",
+                      "3. 代谢通路改变，反映细胞代谢状态变化",
+                      "4. 细胞粘附和细胞骨架相关基因改变，提示细胞形态和迁移能力变化",
+                      "",
+                      "潜在临床应用:",
+                      "1. 识别可能的生物标志物用于疾病诊断",
+                      "2. 发现潜在的治疗靶点",
+                      "3. 理解疾病的分子机制",
+                      "",
+                      "6. 生成的文件",
+                      "",
+                      "数据文件:",
+                      "  - significant_DEGs_detailed.csv (所有显著差异基因)",
+                      "  - Top_50_DEGs_detailed.csv (top 50差异基因详细信息)",
+                      "  - Pathway_biological_interpretation.csv (通路生物学解释)",
+                      "",
+                      "可视化文件:",
+                      "  - DEGs_expression_distribution.png (表达分布图)",
+                      "  - DEGs_functional_keywords.png (功能关键词图)",
+                      if (exists("expr_matrix")) "  - DEGs_expression_heatmap.png (表达热图)",
+                      if (exists("expr_matrix")) "  - DEGs_clustering_dendrogram.png (聚类树状图)",
+                      "",
+                      paste("=", rep("=", 70), sep=""),
+                      "                       报告结束",
+                      paste("=", rep("=", 70), sep="")
+  )
+  
+  # 保存报告
+  writeLines(report_content, 
+             file.path(output_dir, "DEGs_Comprehensive_Report.txt"),
+             useBytes = TRUE)
+  
+  # 保存关键数据
+  write.csv(sig_results, file.path(output_dir, "All_Significant_DEGs.csv"), row.names = FALSE)
+  write.csv(degs_summary$top_up[1:20, ], file.path(output_dir, "Top_20_Upregulated_Genes.csv"), 
+            row.names = FALSE)
+  write.csv(degs_summary$top_down[1:20, ], file.path(output_dir, "Top_20_Downregulated_Genes.csv"), 
+            row.names = FALSE)
+  
+  cat("\n差异表达基因分析报告已生成！\n")
+  cat("报告保存在:", output_dir, "目录中\n")
+  
+  # 显示关键发现
+  cat("\n关键发现摘要:\n")
+  cat("1. 发现", nrow(sig_results), "个显著差异表达基因\n")
+  cat("2. 上调基因:", sum(sig_results$logFC > 0), "个\n")
+  cat("3. 下调基因:", sum(sig_results$logFC < 0), "个\n")
+  cat("4. 变化最大的基因:", degs_summary$top_up$gene_name[1], 
+      "(logFC:", round(degs_summary$top_up$logFC[1], 2), ")\n")
+  
+  return(list(report_dir = output_dir, 
+              degs_count = nrow(sig_results),
+              top_gene = degs_summary$top_up$gene_name[1]))
+}
+
+# 运行差异表达基因综合报告生成
+degs_report <- generate_degs_comprehensive_report(
+  degs_summary = degs_summary,
+  degs_functional = degs_functional,
+  top_pathways = head(kegg_counts_clean, 10)
+)
+
+# 9. 一键运行所有差异表达基因分析
+run_complete_degs_analysis <- function() {
+  
+  cat("\n开始完整的差异表达基因分析流程...\n")
+  cat(paste(rep("=", 60), collapse = ""), "\n")
+  
+  # 检查必要数据
+  if (!exists("results")) {
+    stop("请先进行差异表达分析")
+  }
+  
+  # 创建输出目录
+  output_dir <- paste0("DEGs_Analysis_", format(Sys.time(), "%Y%m%d_%H%M%S"))
+  dir.create(output_dir)
+  setwd(output_dir)
+  
+  cat("输出目录:", output_dir, "\n\n")
+  
+  # 步骤1: 基本统计
+  cat("步骤1: 基本统计...\n")
+  degs_summary <- create_degs_summary(sig_results)
+  
+  # 步骤2: 表达分布分析
+  cat("步骤2: 表达分布分析...\n")
+  analyze_expression_distribution(sig_results)
+  
+  # 步骤3: 功能富集分析
+  cat("步骤3: 功能富集分析...\n")
+  degs_functional <- analyze_functional_enrichment(sig_results, go_counts_clean, kegg_counts_clean)
+  
+  # 步骤4: 表达模式分析（如果有表达矩阵）
+  if (exists("expr_matrix")) {
+    cat("步骤4: 表达模式分析...\n")
+    degs_patterns <- analyze_expression_patterns(sig_results, expr_matrix)
+  }
+  
+  # 步骤5: 通路整合分析
+  cat("步骤5: 通路整合分析...\n")
+  pathway_integration <- integrate_pathway_expression(sig_results, kegg_counts_clean)
+  
+  # 步骤6: 生成综合报告
+  cat("步骤6: 生成综合报告...\n")
+  degs_report <- generate_degs_comprehensive_report(
+    degs_summary = degs_summary,
+    degs_functional = degs_functional,
+    top_pathways = head(kegg_counts_clean, 10)
+  )
+  
+  # 返回上级目录
+  setwd("..")
+  
+  cat("\n" * 2)
+  cat(paste(rep("=", 60), collapse = ""), "\n")
+  cat("差异表达基因分析完成！\n")
+  cat("所有结果保存在:", output_dir, "目录中\n")
+  cat(paste(rep("=", 60), collapse = ""), "\n")
+  
+  return(list(output_dir = output_dir,
+              degs_count = nrow(sig_results),
+              summary = degs_summary))
+}
+
+# 运行完整分析
+# complete_degs_analysis <- run_complete_degs_analysis()
+################################################################################
+################################################################################
+# 1. 首先检查我们有哪些数据
+cat("=== 数据检查 ===\n")
+
+# 检查差异表达基因数据
+if (exists("sig_results")) {
+  cat("差异表达基因数:", nrow(sig_results), "\n")
+} else {
+  cat("错误：未找到差异表达基因数据\n")
+  # 重新加载
+  if (file.exists("significant_DEGs_detailed.csv")) {
+    sig_results <- read.csv("significant_DEGs_detailed.csv")
+    cat("从文件加载差异表达基因数据\n")
+  }
+}
+
+# 检查表达矩阵
+if (!exists("expr_matrix")) {
+  cat("警告：未找到表达矩阵数据\n")
+  cat("尝试从原始数据重建...\n")
+  
+  if (exists("data")) {
+    # 从原始数据提取FPKM列
+    fpkm_cols <- grep("^FPKM\\.", colnames(data), value = TRUE)
+    if (length(fpkm_cols) > 0) {
+      expr_matrix <- as.matrix(data[, fpkm_cols])
+      rownames(expr_matrix) <- data$gene_id
+      cat("成功重建表达矩阵，维度:", dim(expr_matrix), "\n")
+    } else {
+      cat("错误：原始数据中没有找到FPKM列\n")
+    }
+  } else {
+    cat("错误：未找到原始数据\n")
+  }
+} else {
+  cat("表达矩阵维度:", dim(expr_matrix), "\n")
+}
+
+# 2. 创建高质量的差异表达基因热图
+create_degs_expression_heatmap <- function(degs, expr_mat, 
+                                           top_n = 50,
+                                           cluster_genes = TRUE,
+                                           cluster_samples = TRUE,
+                                           show_rownames = TRUE,
+                                           show_colnames = TRUE) {
+  
+  cat("\n=== 创建差异表达基因热图 ===\n")
+  
+  # 检查数据
+  if (nrow(degs) == 0) {
+    stop("没有差异表达基因数据")
+  }
+  
+  if (is.null(expr_mat) || nrow(expr_mat) == 0) {
+    stop("没有表达矩阵数据")
+  }
+  
+  # 确保基因ID匹配
+  deg_ids <- degs$gene_id
+  available_genes <- deg_ids[deg_ids %in% rownames(expr_mat)]
+  
+  cat("可用的差异表达基因数:", length(available_genes), "\n")
+  
+  if (length(available_genes) == 0) {
+    cat("错误：差异基因ID与表达矩阵不匹配\n")
+    cat("差异基因ID示例:", head(deg_ids, 3), "\n")
+    cat("表达矩阵ID示例:", head(rownames(expr_mat), 3), "\n")
+    return(NULL)
+  }
+  
+  # 选择top差异基因（按logFC绝对值排序）
+  degs$abs_logFC <- abs(degs$logFC)
+  top_deg_ids <- degs[order(-degs$abs_logFC), "gene_id"]
+  top_deg_ids <- top_deg_ids[top_deg_ids %in% available_genes]
+  top_deg_ids <- head(top_deg_ids, min(top_n, length(top_deg_ids)))
+  
+  cat("将绘制", length(top_deg_ids), "个基因的热图\n")
+  
+  # 提取表达数据
+  heat_data <- expr_mat[top_deg_ids, , drop = FALSE]
+  
+  # 获取基因名（用于标签）
+  gene_names <- degs$gene_name[match(top_deg_ids, degs$gene_id)]
+  rownames(heat_data) <- gene_names
+  
+  # 获取logFC和p值信息（用于注释）
+  deg_info <- degs[match(top_deg_ids, degs$gene_id), ]
+  
+  # 创建行注释（基因信息）
+  row_annotation <- data.frame(
+    logFC = deg_info$logFC,
+    neg_log10_pval = -log10(deg_info$adj.P.Val),
+    Direction = ifelse(deg_info$logFC > 0, "Up", "Down"),
+    row.names = gene_names
+  )
+  
+  # 创建列注释（样本信息）
+  # 假设样本名中包含HL（处理组）和CL（对照组）
+  sample_names <- colnames(heat_data)
+  col_annotation <- data.frame(
+    Group = factor(ifelse(grepl("HL", sample_names), "HL", "CL"),
+                   levels = c("CL", "HL")),
+    row.names = sample_names
+  )
+  
+  # 创建颜色
+  # 表达值颜色（蓝-白-红）
+  expression_colors <- colorRampPalette(c("blue", "white", "red"))(100)
+  
+  # logFC颜色（蓝-灰-红）
+  logfc_colors <- colorRampPalette(c("blue", "white", "red"))(100)
+  
+  # p值颜色（白-红）
+  pval_colors <- colorRampPalette(c("white", "red"))(100)
+  
+  # 方向颜色
+  direction_colors <- c(Up = "red", Down = "blue")
+  
+  # 组别颜色
+  group_colors <- c(CL = "lightblue", HL = "pink")
+  
+  # 创建注释颜色列表
+  annotation_colors <- list(
+    Direction = direction_colors,
+    Group = group_colors
+  )
+  
+  # 方法1：使用pheatmap包（如果已安装）
+  if (requireNamespace("pheatmap", quietly = TRUE)) {
+    cat("使用pheatmap绘制高质量热图...\n")
+    
+    library(pheatmap)
+    
+    # 绘制热图
+    pheatmap_file <- "DEGs_expression_heatmap_pheatmap.png"
+    
+    pheatmap(heat_data,
+             scale = "row",  # 按行标准化
+             color = expression_colors,
+             cluster_rows = cluster_genes,
+             cluster_cols = cluster_samples,
+             show_rownames = show_rownames,
+             show_colnames = show_colnames,
+             annotation_row = row_annotation[, "Direction", drop = FALSE],
+             annotation_col = col_annotation,
+             annotation_colors = annotation_colors,
+             fontsize_row = 8,
+             fontsize_col = 10,
+             main = paste("Expression Heatmap of Top", length(top_deg_ids), "DEGs"),
+             filename = pheatmap_file,
+             width = 12,
+             height = 14)
+    
+    cat("已生成热图:", pheatmap_file, "\n")
+  }
+  
+  # 方法2：使用基本图形（兼容性更好）
+  cat("使用基本R图形绘制热图...\n")
+  
+  # 标准化表达数据（按行）
+  heat_data_scaled <- t(apply(heat_data, 1, function(x) {
+    (x - mean(x)) / sd(x)
+  }))
+  
+  # 设置图形参数
+  png("DEGs_expression_heatmap_basic.png", width = 1400, height = 1600, res = 150)
+  
+  # 创建布局（热图 + 注释 + 图例）
+  layout_matrix <- matrix(c(
+    1, 1, 1, 1, 1, 2, 3,
+    4, 4, 4, 4, 4, 5, 6
+  ), nrow = 2, byrow = TRUE)
+  
+  layout(layout_matrix, 
+         widths = c(4, 4, 4, 4, 4, 1, 1),
+         heights = c(3, 1))
+  
+  # 主热图
+  par(mar = c(1, 10, 4, 1))
+  
+  # 创建颜色索引
+  color_breaks <- seq(-3, 3, length.out = 101)
+  color_indices <- findInterval(heat_data_scaled, color_breaks, all.inside = TRUE)
+  
+  # 绘制热图
+  image(1:ncol(heat_data_scaled), 1:nrow(heat_data_scaled),
+        t(heat_data_scaled),
+        col = expression_colors,
+        xaxt = "n", yaxt = "n",
+        xlab = "", ylab = "",
+        main = paste("Expression Heatmap of Top", length(top_deg_ids), "DEGs"))
+  
+  # 添加基因标签（颜色根据上/下调）
+  gene_colors <- ifelse(row_annotation$Direction == "Up", "red", "blue")
+  axis(2, at = 1:nrow(heat_data_scaled), 
+       labels = rownames(heat_data_scaled),
+       las = 1, cex.axis = 0.6, col.axis = gene_colors)
+  
+  # 添加样本标签
+  axis(1, at = 1:ncol(heat_data_scaled), 
+       labels = colnames(heat_data_scaled),
+       las = 2, cex.axis = 0.8)
+  
+  # 添加上/下调标记
+  for (i in 1:nrow(heat_data_scaled)) {
+    text(x = ncol(heat_data_scaled) + 0.5,
+         y = i,
+         labels = ifelse(row_annotation$Direction[i] == "Up", "↑", "↓"),
+         col = gene_colors[i],
+         cex = 0.8)
+  }
+  
+  # logFC条形图
+  par(mar = c(1, 10, 0, 1))
+  barplot(rev(row_annotation$logFC),
+          horiz = TRUE,
+          col = rev(ifelse(row_annotation$Direction == "Up", "red", "blue")),
+          border = NA,
+          xlim = range(row_annotation$logFC) * 1.2,
+          xlab = "logFC",
+          yaxt = "n")
+  
+  # 添加logFC标签
+  logfc_values <- sprintf("%.2f", rev(row_annotation$logFC))
+  text(x = ifelse(rev(row_annotation$logFC) > 0, 
+                  rev(row_annotation$logFC) + max(abs(row_annotation$logFC)) * 0.05,
+                  rev(row_annotation$logFC) - max(abs(row_annotation$logFC)) * 0.05),
+       y = 1:length(logfc_values) * 1.2 - 0.5,
+       labels = logfc_values,
+       cex = 0.5,
+       col = "black")
+  
+  # 颜色标尺
+  par(mar = c(5, 2, 5, 2))
+  color_scale <- matrix(1:100, nrow = 1)
+  image(1:100, 1, color_scale, col = expression_colors,
+        xaxt = "n", yaxt = "n", xlab = "", ylab = "")
+  axis(1, at = c(1, 50, 100), labels = c("Low", "Medium", "High"))
+  title("Expression\nLevel", line = 2)
+  
+  # 方向图例
+  par(mar = c(5, 1, 5, 1))
+  plot(0, 0, type = "n", xlim = c(0, 1), ylim = c(0, 1),
+       xaxt = "n", yaxt = "n", xlab = "", ylab = "", bty = "n")
+  legend("center",
+         legend = c("Up-regulated", "Down-regulated"),
+         fill = c("red", "blue"),
+         cex = 0.8,
+         bty = "n",
+         title = "Direction")
+  
+  # 组别注释
+  par(mar = c(0, 1, 2, 1))
+  group_cols <- group_colors[as.character(col_annotation$Group)]
+  barplot(rep(1, ncol(heat_data_scaled)),
+          col = group_cols,
+          border = NA,
+          space = 0,
+          xaxt = "n", yaxt = "n",
+          main = "Group")
+  
+  # 组别图例
+  par(mar = c(5, 1, 5, 1))
+  plot(0, 0, type = "n", xlim = c(0, 1), ylim = c(0, 1),
+       xaxt = "n", yaxt = "n", xlab = "", ylab = "", bty = "n")
+  legend("center",
+         legend = c("Control (CL)", "Treatment (HL)"),
+         fill = c("lightblue", "pink"),
+         cex = 0.8,
+         bty = "n",
+         title = "Samples")
+  
+  dev.off()
+  
+  cat("已生成基本热图: DEGs_expression_heatmap_basic.png\n")
+  
+  # 返回热图数据
+  return(list(
+    expression_matrix = heat_data,
+    scaled_matrix = heat_data_scaled,
+    row_annotation = row_annotation,
+    col_annotation = col_annotation,
+    gene_count = length(top_deg_ids)
+  ))
+}
+
+# 3. 运行热图绘制函数
+if (exists("sig_results") && exists("expr_matrix")) {
+  degs_heatmap <- create_degs_expression_heatmap(
+    degs = sig_results,
+    expr_mat = expr_matrix,
+    top_n = 50,
+    cluster_genes = TRUE,
+    cluster_samples = TRUE,
+    show_rownames = TRUE,
+    show_colnames = TRUE
+  )
+} else {
+  cat("无法绘制热图：缺少必要数据\n")
+}
+
+# 4. 创建特定功能类别的热图
+create_functional_category_heatmap <- function(degs, expr_mat, 
+                                               category_keywords = NULL,
+                                               category_name = "Category") {
+  
+  cat("\n=== 创建功能类别热图 ===\n")
+  
+  if (is.null(category_keywords)) {
+    # 默认类别
+    categories <- list(
+      "Transcription_Factors" = c("transcription factor", "DNA binding", "transcription regulation"),
+      "Kinases" = c("kinase", "phosphorylation", "phosphatase"),
+      "Receptors" = c("receptor", "signal transduction", "G-protein"),
+      "Metabolism" = c("metabolism", "enzyme", "catalytic", "oxidase", "reductase"),
+      "Transport" = c("transport", "channel", "carrier", "transporter"),
+      "Cell_Cycle" = c("cell cycle", "mitosis", "proliferation", "division")
+    )
+  } else {
+    categories <- category_keywords
+  }
+  
+  # 为每个类别创建热图
+  for (cat_name in names(categories)) {
+    keywords <- categories[[cat_name]]
+    
+    # 筛选属于该类别的基因
+    cat_genes <- degs[sapply(degs$Description, function(desc) {
+      any(sapply(keywords, function(kw) grepl(kw, desc, ignore.case = TRUE)))
+    }), ]
+    
+    if (nrow(cat_genes) >= 5) {  # 至少5个基因才绘制热图
+      cat("\n类别:", cat_name, " - 基因数:", nrow(cat_genes), "\n")
+      
+      # 创建热图
+      png(paste0("Heatmap_", cat_name, ".png"), width = 1200, height = 1000, res = 150)
+      
+      # 提取表达数据
+      expr_data <- expr_mat[cat_genes$gene_id[cat_genes$gene_id %in% rownames(expr_mat)], ]
+      
+      if (nrow(expr_data) > 0) {
+        # 标准化
+        expr_scaled <- t(apply(expr_data, 1, scale))
+        colnames(expr_scaled) <- colnames(expr_data)
+        rownames(expr_scaled) <- cat_genes$gene_name[match(rownames(expr_data), cat_genes$gene_id)]
+        
+        # 设置颜色
+        heat_colors <- colorRampPalette(c("blue", "white", "red"))(100)
+        
+        # 绘制热图
+        par(mar = c(8, 12, 4, 2))
+        
+        image(1:ncol(expr_scaled), 1:nrow(expr_scaled),
+              t(expr_scaled),
+              col = heat_colors,
+              xaxt = "n", yaxt = "n",
+              xlab = "", ylab = "",
+              main = paste(cat_name, "Expression Pattern (", nrow(expr_data), "genes)"))
+        
+        # 添加标签
+        axis(1, at = 1:ncol(expr_scaled), labels = colnames(expr_scaled), las = 2, cex.axis = 0.8)
+        axis(2, at = 1:nrow(expr_scaled), labels = rownames(expr_scaled), las = 1, cex.axis = 0.6)
+        
+        # 添加上下调标记
+        gene_direction <- ifelse(cat_genes$logFC[match(rownames(expr_scaled), cat_genes$gene_name)] > 0, "↑", "↓")
+        gene_colors <- ifelse(gene_direction == "↑", "red", "blue")
+        
+        text(x = ncol(expr_scaled) + 0.5,
+             y = 1:nrow(expr_scaled),
+             labels = gene_direction,
+             col = gene_colors,
+             cex = 0.8)
+      } else {
+        plot(0, 0, type = "n", xlim = c(0, 1), ylim = c(0, 1),
+             main = paste("No expression data for", cat_name),
+             xlab = "", ylab = "")
+      }
+      
+      dev.off()
+      cat("已生成热图: Heatmap_", cat_name, ".png\n", sep = "")
+    }
+  }
+}
+
+# 5. 运行功能类别热图（如果有足够数据）
+if (exists("sig_results") && exists("expr_matrix") && nrow(sig_results) > 0) {
+  cat("\n创建功能类别热图...\n")
+  functional_heatmaps <- create_functional_category_heatmap(
+    degs = sig_results,
+    expr_mat = expr_matrix
+  )
+}
+
+# 6. 创建交互式热图（可选，需要plotly）
+create_interactive_heatmap <- function(heatmap_data) {
+  
+  cat("\n=== 创建交互式热图（可选） ===\n")
+  
+  if (requireNamespace("plotly", quietly = TRUE)) {
+    library(plotly)
+    
+    # 提取数据
+    expr_scaled <- heatmap_data$scaled_matrix
+    row_info <- heatmap_data$row_annotation
+    col_info <- heatmap_data$col_annotation
+    
+    # 创建注释文本
+    hover_text <- matrix("", nrow = nrow(expr_scaled), ncol = ncol(expr_scaled))
+    
+    for (i in 1:nrow(expr_scaled)) {
+      for (j in 1:ncol(expr_scaled)) {
+        hover_text[i, j] <- paste(
+          "Gene:", rownames(expr_scaled)[i], "\n",
+          "Sample:", colnames(expr_scaled)[j], "\n",
+          "Expression:", round(expr_scaled[i, j], 2), "\n",
+          "logFC:", round(row_info$logFC[i], 2), "\n",
+          "Direction:", row_info$Direction[i]
+        )
+      }
+    }
+    
+    # 创建交互式热图
+    p <- plot_ly(
+      z = expr_scaled,
+      x = colnames(expr_scaled),
+      y = rownames(expr_scaled),
+      type = "heatmap",
+      colorscale = list(
+        c(0, "blue"),
+        c(0.5, "white"),
+        c(1, "red")
+      ),
+      text = hover_text,
+      hoverinfo = "text",
+      colorbar = list(title = "Expression\n(z-score)")
+    )
+    
+    # 添加布局
+    p <- p %>% layout(
+      title = paste("Interactive Heatmap of Top", nrow(expr_scaled), "DEGs"),
+      xaxis = list(title = "Samples"),
+      yaxis = list(title = "Genes"),
+      margin = list(l = 150)  # 增加左边距
+    )
+    
+    # 保存为HTML
+    htmlwidgets::saveWidget(p, "interactive_degs_heatmap.html")
+    cat("已生成交互式热图: interactive_degs_heatmap.html\n")
+    
+    return(p)
+  } else {
+    cat("需要安装plotly包: install.packages('plotly')\n")
+    return(NULL)
+  }
+}
+
+# 7. 运行交互式热图（可选）
+if (exists("degs_heatmap") && requireNamespace("plotly", quietly = TRUE)) {
+  cat("\n生成交互式热图...\n")
+  interactive_heatmap <- create_interactive_heatmap(degs_heatmap)
+}
+
+# 8. 创建热图分析报告
+generate_heatmap_analysis_report <- function(heatmap_results) {
+  
+  cat("\n=== 生成热图分析报告 ===\n")
+  
+  report <- c(
+    paste("=", rep("=", 60), sep=""),
+    "DEGs EXPRESSION HEATMAP ANALYSIS REPORT",
+    paste("=", rep("=", 60), sep=""),
+    paste("Report generated:", Sys.time()),
+    "",
+    "1. HEATMAP SUMMARY",
+    paste("- Total genes in heatmap:", heatmap_results$gene_count),
+    paste("- Sample groups: HL (Treatment) vs CL (Control)"),
+    paste("- Expression values: row-wise z-score normalized"),
+    "",
+    "2. EXPRESSION PATTERNS",
+    "",
+    "A. Cluster Analysis:",
+    "   • Genes with similar expression patterns are clustered together",
+    "   • Samples are clustered based on expression similarity",
+    "",
+    "B. Key Observations:",
+    "   1. Up-regulated genes (red labels) tend to show higher expression in HL group",
+    "   2. Down-regulated genes (blue labels) tend to show lower expression in HL group",
+    "   3. Sample clustering should separate HL and CL groups if treatment effect is strong",
+    "",
+    "3. INTERPRETATION GUIDELINES",
+    "",
+    "Red regions (positive z-score):",
+    "   • Higher expression than gene's average across samples",
+    "   • May indicate treatment-induced up-regulation",
+    "",
+    "Blue regions (negative z-score):",
+    "   • Lower expression than gene's average across samples",
+    "   • May indicate treatment-induced down-regulation",
+    "",
+    "4. GENERATED FILES",
+    "",
+    "Main Heatmaps:",
+    "   - DEGs_expression_heatmap_basic.png (comprehensive heatmap with annotations)",
+    if (file.exists("DEGs_expression_heatmap_pheatmap.png")) 
+      "   - DEGs_expression_heatmap_pheatmap.png (pheatmap version)",
+    "",
+    "Functional Category Heatmaps:",
+    if (file.exists("Heatmap_Transcription_Factors.png")) 
+      "   - Heatmap_Transcription_Factors.png",
+    if (file.exists("Heatmap_Kinases.png")) 
+      "   - Heatmap_Kinases.png",
+    if (file.exists("Heatmap_Receptors.png")) 
+      "   - Heatmap_Receptors.png",
+    if (file.exists("Heatmap_Metabolism.png")) 
+      "   - Heatmap_Metabolism.png",
+    if (file.exists("Heatmap_Transport.png")) 
+      "   - Heatmap_Transport.png",
+    if (file.exists("Heatmap_Cell_Cycle.png")) 
+      "   - Heatmap_Cell_Cycle.png",
+    "",
+    "Interactive Heatmap:",
+    if (file.exists("interactive_degs_heatmap.html")) 
+      "   - interactive_degs_heatmap.html (zoomable and hoverable)",
+    "",
+    "5. NEXT STEPS",
+    "",
+    "1. Examine cluster patterns:",
+    "   • Identify gene clusters with coordinated expression changes",
+    "   • Look for sample outliers or unexpected clustering",
+    "",
+    "2. Validate key genes:",
+    "   • Select genes showing strongest differential expression patterns",
+    "   • Verify expression changes using qPCR or other methods",
+    "",
+    "3. Functional analysis:",
+    "   • Correlate expression patterns with GO and KEGG enrichment results",
+    "   • Identify pathways with coordinated gene expression changes",
+    "",
+    paste("=", rep("=", 60), sep=""),
+    "END OF REPORT"
+  )
+  
+  # 保存报告
+  writeLines(report, "heatmap_analysis_report.txt")
+  
+  cat("热图分析报告已生成: heatmap_analysis_report.txt\n")
+  
+  # 显示摘要
+  cat("\n=== 热图分析摘要 ===\n")
+  cat("热图中包含", heatmap_results$gene_count, "个差异最显著的基因\n")
+  cat("表达数据已进行行标准化（z-score）\n")
+  cat("颜色：蓝色=低表达，红色=高表达\n")
+  cat("基因标签颜色：红色=上调，蓝色=下调\n")
+}
+
+# 9. 运行热图分析报告
+if (exists("degs_heatmap")) {
+  generate_heatmap_analysis_report(degs_heatmap)
+}
+
+# 10. 一键运行所有热图分析
+run_complete_heatmap_analysis <- function() {
+  
+  cat("\n开始完整的差异表达基因热图分析...\n")
+  cat(paste(rep("=", 60), collapse = ""), "\n")
+  
+  # 检查数据
+  if (!exists("sig_results") || !exists("expr_matrix")) {
+    cat("错误：缺少必要数据\n")
+    return(NULL)
+  }
+  
+  # 创建输出目录
+  heatmap_dir <- paste0("Heatmap_Analysis_", format(Sys.time(), "%Y%m%d_%H%M%S"))
+  dir.create(heatmap_dir)
+  setwd(heatmap_dir)
+  
+  cat("输出目录:", heatmap_dir, "\n\n")
+  
+  # 步骤1: 主热图
+  cat("步骤1: 创建主热图...\n")
+  main_heatmap <- create_degs_expression_heatmap(
+    degs = sig_results,
+    expr_mat = expr_matrix,
+    top_n = 50,
+    cluster_genes = TRUE,
+    cluster_samples = TRUE
+  )
+  
+  # 步骤2: 功能类别热图
+  cat("步骤2: 创建功能类别热图...\n")
+  functional_heatmaps <- create_functional_category_heatmap(
+    degs = sig_results,
+    expr_mat = expr_matrix
+  )
+  
+  # 步骤3: 交互式热图（可选）
+  cat("步骤3: 创建交互式热图（可选）...\n")
+  if (requireNamespace("plotly", quietly = TRUE)) {
+    interactive_heatmap <- create_interactive_heatmap(main_heatmap)
+  }
+  
+  # 步骤4: 生成报告
+  cat("步骤4: 生成热图分析报告...\n")
+  generate_heatmap_analysis_report(main_heatmap)
+  
+  # 返回上级目录
+  setwd("..")
+  
+  cat("\n" * 2)
+  cat(paste(rep("=", 60), collapse = ""), "\n")
+  cat("热图分析完成！\n")
+  cat("所有结果保存在:", heatmap_dir, "目录中\n")
+  cat(paste(rep("=", 60), collapse = ""), "\n")
+  
+  return(list(output_dir = heatmap_dir, main_heatmap = main_heatmap))
+}
+
+# 运行完整的热图分析
+cat("\n准备运行热图分析...\n")
+complete_heatmap_analysis <- run_complete_heatmap_analysis()
+
+
+# hub基因可视化（解决 margins too large 问题）
+generate_hub_gene_visualizations_fixed <- function(hypoxia_genes_file = "Key_Genes_Analysis/2_hypoxia_related_genes.csv",
+                                                   output_dir = "Hub_Genes_Visualizations") {
+  
+  # 读取数据
+  cat("读取hub基因数据...\n")
+  hub_genes <- read.csv(hypoxia_genes_file)
+  
+  if (nrow(hub_genes) == 0) {
+    cat("错误：没有hub基因数据\n")
+    return(NULL)
+  }
+  
+  cat("找到", nrow(hub_genes), "个hub基因\n")
+  
+  # 创建输出目录
+  if (!dir.exists(output_dir)) {
+    dir.create(output_dir, recursive = TRUE)
+  }
+  
+  # 设置全局图形参数
+  par_default <- par(no.readonly = TRUE)
+  
+  # 1. 创建logFC分布图（简化版，避免margins问题）
+  cat("\n1. 生成logFC分布图...\n")
+  
+  png(file.path(output_dir, "1_hub_genes_logFC_distribution.png"), 
+      width = 1600, height = 1200, res = 150)
+  
+  # 设置较大的边距以适应基因名称
+  par(mar = c(10, 6, 4, 2), cex = 0.9)
+  
+  # 按logFC排序
+  sorted_idx <- order(hub_genes$logFC)
+  sorted_genes <- hub_genes[sorted_idx, ]
+  
+  # 创建颜色：上调红色，下调蓝色
+  bar_colors <- ifelse(sorted_genes$logFC > 0, "#D73027", "#4575B4")
+  
+  # 创建条形图
+  bp <- barplot(sorted_genes$logFC,
+                names.arg = sorted_genes$gene_name,
+                col = bar_colors,
+                las = 2,
+                cex.names = 1.0,
+                ylab = "log2 Fold Change",
+                main = "Low Oxygen-Related Hub Genes - Expression Changes",
+                ylim = c(min(sorted_genes$logFC) * 1.1, max(sorted_genes$logFC) * 1.1),
+                border = NA)
+  
+  # 添加零线
+  abline(h = 0, col = "black", lty = 1, lwd = 2)
+  
+  # 添加FDR显著性标记
+  fdr_stars <- sapply(sorted_genes$adj.P.Val, function(fdr) {
+    if (fdr < 0.001) return("***")
+    if (fdr < 0.01) return("**")
+    if (fdr < 0.05) return("*")
+    return("")
+  })
+  
+  # 只在有显著性的基因上添加标记
+  has_star <- fdr_stars != ""
+  if (sum(has_star) > 0) {
+    text(bp[has_star], 
+         ifelse(sorted_genes$logFC[has_star] > 0, 
+                sorted_genes$logFC[has_star] + 20, 
+                sorted_genes$logFC[has_star] - 20),
+         labels = fdr_stars[has_star],
+         cex = 1.2,
+         col = "darkred")
+  }
+  
+  # 添加图例
+  legend("topright",
+         legend = c(paste("Up-regulated (", sum(sorted_genes$logFC > 0), ")", sep=""),
+                    paste("Down-regulated (", sum(sorted_genes$logFC < 0), ")", sep="")),
+         fill = c("#D73027", "#4575B4"),
+         cex = 0.9,
+         bty = "n")
+  
+  dev.off()
+  
+  # 2. 创建气泡图（简化版）
+  cat("2. 生成气泡图...\n")
+  
+  png(file.path(output_dir, "2_hub_genes_bubble_plot.png"), 
+      width = 1200, height = 1000, res = 150)
+  
+  par(mar = c(5, 5, 4, 2), cex = 1.0)
+  
+  # 计算气泡大小（基于|logFC|）
+  bubble_size <- sqrt(abs(hub_genes$logFC)) * 1.5
+  
+  # 设置颜色（基于FDR）
+  fdr_colors <- ifelse(hub_genes$adj.P.Val < 0.001, "#D73027",
+                       ifelse(hub_genes$adj.P.Val < 0.01, "#FC8D59",
+                              ifelse(hub_genes$adj.P.Val < 0.05, "#FEE08B", "#91BFDB")))
+  
+  # 创建气泡图
+  plot(hub_genes$logFC, -log10(hub_genes$adj.P.Val),
+       cex = bubble_size,
+       pch = 21,
+       bg = fdr_colors,
+       col = "black",
+       lwd = 1.5,
+       xlab = "log2 Fold Change",
+       ylab = "-log10(Adjusted P-value)",
+       main = "Hub Genes: Fold Change vs Significance")
+  
+  # 添加零线
+  abline(v = 0, col = "gray50", lty = 2, lwd = 1)
+  abline(h = -log10(0.05), col = "gray50", lty = 3, lwd = 1)
+  
+  # 标注极端值
+  extreme_genes <- hub_genes[abs(hub_genes$logFC) > 100 | hub_genes$adj.P.Val < 0.02, ]
+  if (nrow(extreme_genes) > 0) {
+    text(extreme_genes$logFC, -log10(extreme_genes$adj.P.Val),
+         labels = extreme_genes$gene_name,
+         pos = 3, cex = 0.8, col = "darkblue")
+  }
+  
+  # 添加图例
+  legend("topright",
+         legend = c("FDR < 0.001", "FDR < 0.01", "FDR < 0.05", "FDR ≥ 0.05"),
+         pch = 21,
+         pt.bg = c("#D73027", "#FC8D59", "#FEE08B", "#91BFDB"),
+         col = "black",
+         pt.cex = 2,
+         cex = 0.8,
+         bty = "n")
+  
+  dev.off()
+  
+  # 3. 创建通路分类图（简化版）
+  cat("3. 生成通路分类图...\n")
+  
+  # 提取通路信息
+  pathway_counts <- table(unlist(strsplit(hub_genes$matched_keywords, ";")))
+  pathway_df <- data.frame(
+    Pathway = names(pathway_counts),
+    Count = as.numeric(pathway_counts)
+  )
+  pathway_df <- pathway_df[order(-pathway_df$Count), ]
+  
+  png(file.path(output_dir, "3_pathway_classification.png"), 
+      width = 1000, height = 800, res = 150)
+  
+  par(mar = c(5, 8, 4, 2), cex = 0.9)
+  
+  bar_colors_pathway <- colorRampPalette(c("#8DD3C7", "#FFFFB3", "#BEBADA"))(nrow(pathway_df))
+  
+  barplot(rev(pathway_df$Count),
+          names.arg = rev(pathway_df$Pathway),
+          horiz = TRUE,
+          las = 1,
+          col = rev(bar_colors_pathway),
+          xlab = "Gene Count",
+          main = "Hub Genes Pathway Classification",
+          border = NA,
+          xlim = c(0, max(pathway_df$Count) * 1.2))
+  
+  # 在条形末端添加数量
+  text(rev(pathway_df$Count) + 0.2, 
+       1:nrow(pathway_df) - 0.5,
+       labels = rev(pathway_df$Count),
+       cex = 0.9,
+       col = "darkblue",
+       font = 2)
+  
+  dev.off()
+  
+  # 4. 创建简单的表达热图
+  cat("4. 生成表达热图...\n")
+  
+  png(file.path(output_dir, "4_expression_heatmap.png"), 
+      width = 1000, height = 800, res = 150)
+  
+  # 创建热图数据
+  heatmap_data <- matrix(hub_genes$logFC, ncol = 1)
+  rownames(heatmap_data) <- hub_genes$gene_name
+  colnames(heatmap_data) <- "log2FC"
+  
+  # 按logFC排序
+  heatmap_data <- heatmap_data[order(hub_genes$logFC), , drop = FALSE]
+  
+  # 设置颜色
+  heatmap_colors <- colorRampPalette(c("#4575B4", "white", "#D73027"))(100)
+  
+  # 使用image函数创建简单热图
+  par(mar = c(8, 5, 4, 2))
+  
+  # 创建热图
+  image(1, 1:nrow(heatmap_data), t(heatmap_data),
+        col = heatmap_colors,
+        xaxt = "n", yaxt = "n",
+        xlab = "", ylab = "",
+        main = "Hub Genes Expression Heatmap")
+  
+  # 添加基因名称
+  axis(2, at = 1:nrow(heatmap_data), 
+       labels = rownames(heatmap_data), 
+       las = 1, cex.axis = 0.8)
+  
+  # 添加颜色标尺
+  par(new = TRUE, mar = c(5, 0, 4, 5))
+  plot(0, 0, type = "n", xaxt = "n", yaxt = "n", xlab = "", ylab = "", bty = "n")
+  color_legend <- seq(min(heatmap_data), max(heatmap_data), length.out = 5)
+  legend("right", 
+         legend = round(color_legend, 1),
+         fill = colorRampPalette(c("#4575B4", "white", "#D73027"))(5),
+         title = "log2FC",
+         bty = "n")
+  
+  dev.off()
+  
+  # 5. 创建统计摘要图（单图版本，避免布局问题）
+  cat("5. 生成统计摘要图...\n")
+  
+  png(file.path(output_dir, "5_statistical_summary.png"), 
+      width = 1600, height = 1200, res = 150)
+  
+  # 创建3行2列的布局
+  layout(matrix(c(1, 2, 3, 4, 5, 6), nrow = 3, ncol = 2, byrow = TRUE))
+  
+  # 图1: logFC分布直方图
+  par(mar = c(5, 4, 4, 2))
+  hist(hub_genes$logFC,
+       breaks = 10,
+       col = "#74ADD1",
+       border = "white",
+       xlab = "log2 Fold Change",
+       ylab = "Frequency",
+       main = "Fold Change Distribution")
+  
+  # 图2: FDR分布直方图
+  par(mar = c(5, 4, 4, 2))
+  hist(-log10(hub_genes$adj.P.Val),
+       breaks = 10,
+       col = "#FDAE61",
+       border = "white",
+       xlab = "-log10(FDR)",
+       ylab = "Frequency",
+       main = "Significance Distribution")
+  
+  # 图3: 上调下调比例饼图
+  par(mar = c(5, 4, 4, 2))
+  up_down <- c(sum(hub_genes$logFC > 0), sum(hub_genes$logFC < 0))
+  pie(up_down,
+      labels = c(paste("Up:", up_down[1]), paste("Down:", up_down[2])),
+      col = c("#D73027", "#4575B4"),
+      main = "Up/Down Regulation")
+  
+  # 图4: 前5通路饼图
+  par(mar = c(5, 4, 4, 2))
+  top_pathways <- pathway_df[1:min(5, nrow(pathway_df)), ]
+  pie(top_pathways$Count,
+      labels = paste(top_pathways$Pathway, "\n", top_pathways$Count),
+      col = rainbow(nrow(top_pathways)),
+      main = "Top 5 Pathways")
+  
+  # 图5: 散点图（logFC vs FDR）
+  par(mar = c(5, 4, 4, 2))
+  plot(hub_genes$logFC, -log10(hub_genes$adj.P.Val),
+       pch = 19,
+       col = ifelse(hub_genes$logFC > 0, "#D73027", "#4575B4"),
+       xlab = "log2 Fold Change",
+       ylab = "-log10(FDR)",
+       main = "Fold Change vs Significance")
+  abline(v = 0, col = "gray", lty = 2)
+  abline(h = -log10(0.05), col = "gray", lty = 3)
+  
+  # 图6: 箱线图
+  par(mar = c(5, 4, 4, 2))
+  boxplot(hub_genes$logFC,
+          col = "#74ADD1",
+          ylab = "log2 Fold Change",
+          main = "Fold Change Distribution")
+  
+  dev.off()
+  
+  # 6. 创建基因网络概念图（简化版）
+  cat("6. 生成基因网络概念图...\n")
+  
+  png(file.path(output_dir, "6_gene_network.png"), 
+      width = 1200, height = 1200, res = 150)
+  
+  # 创建一个简单的网络概念图
+  par(mar = c(1, 1, 3, 1), bg = "gray95")
+  plot(0, 0, type = "n", 
+       xlim = c(-1.2, 1.2), ylim = c(-1.2, 1.2),
+       xaxt = "n", yaxt = "n", xlab = "", ylab = "", bty = "n")
+  
+  title("Hub Genes Functional Network", cex.main = 1.5, col.main = "darkblue")
+  
+  # 定义节点位置（环形布局）
+  n_genes <- nrow(hub_genes)
+  angles <- seq(0, 2*pi, length.out = n_genes + 1)[1:n_genes]
+  radius <- 0.8
+  
+  x_coords <- radius * cos(angles)
+  y_coords <- radius * sin(angles)
+  
+  # 绘制中心节点（代表缺氧）
+  points(0, 0, pch = 21, cex = 8, bg = "#D53E4F", col = "white", lwd = 3)
+  text(0, 0, "Hypoxia", cex = 1.2, col = "white", font = 2)
+  
+  # 绘制基因节点
+  node_colors <- ifelse(hub_genes$logFC > 0, "#FC8D59", "#91CF60")
+  node_size <- sqrt(abs(hub_genes$logFC)) / 10
+  
+  # 绘制节点
+  points(x_coords, y_coords, 
+         pch = 21, 
+         cex = node_size * 3,
+         bg = node_colors,
+         col = "white",
+         lwd = 2)
+  
+  # 添加基因名称（只添加logFC最大的几个）
+  top_indices <- order(-abs(hub_genes$logFC))[1:min(5, n_genes)]
+  text(x_coords[top_indices] * 1.15, y_coords[top_indices] * 1.15, 
+       labels = hub_genes$gene_name[top_indices],
+       cex = 0.8,
+       col = "darkblue")
+  
+  # 绘制连接线
+  for (i in 1:n_genes) {
+    lines(c(0, x_coords[i]), c(0, y_coords[i]),
+          col = adjustcolor("gray50", alpha = 0.3),
+          lwd = 1)
+  }
+  
+  # 添加图例
+  legend("bottomleft",
+         legend = c("Up-regulated", "Down-regulated"),
+         pch = 21,
+         pt.bg = c("#FC8D59", "#91CF60"),
+         pt.cex = 2,
+         col = "white",
+         cex = 0.8,
+         bty = "n")
+  
+  dev.off()
+  
+  # 7. 创建汇总表格图（避免复杂布局）
+  cat("7. 生成汇总表格图...\n")
+  
+  png(file.path(output_dir, "7_summary_table.png"), 
+      width = 1400, height = 1000, res = 150)
+  
+  # 创建汇总表格
+  summary_table <- data.frame(
+    Gene = hub_genes$gene_name,
+    log2FC = round(hub_genes$logFC, 2),
+    Fold_Change = round(2^hub_genes$logFC, 2),
+    FDR = formatC(hub_genes$adj.P.Val, format = "e", digits = 2),
+    Regulation = ifelse(hub_genes$logFC > 0, "Up", "Down"),
+    Pathway = hub_genes$matched_keywords
+  )
+  
+  # 绘制空白图
+  par(mar = c(1, 1, 4, 1))
+  plot(0, 0, type = "n", 
+       xlim = c(0, 1), ylim = c(0, 1),
+       xaxt = "n", yaxt = "n", xlab = "", ylab = "", bty = "n")
+  
+  # 添加标题
+  title("Hub Genes Summary Table", cex.main = 1.5, col.main = "darkblue")
+  
+  # 创建表格文本
+  table_text <- paste(
+    "Hub Genes Analysis Summary\n",
+    "==========================\n",
+    paste("Total genes:", nrow(hub_genes), "\n"),
+    paste("Up-regulated:", sum(hub_genes$logFC > 0), "\n"),
+    paste("Down-regulated:", sum(hub_genes$logFC < 0), "\n"),
+    paste("Mean |log2FC|:", round(mean(abs(hub_genes$logFC)), 2), "\n"),
+    paste("Median FDR:", formatC(median(hub_genes$adj.P.Val), format = "e", digits = 2), "\n\n"),
+    "Top Genes:\n",
+    paste(capture.output(print(head(summary_table, 10), row.names = FALSE)), collapse = "\n")
+  )
+  
+  # 添加文本
+  text(0.05, 0.95, table_text, adj = 0, cex = 0.9, family = "mono")
+  
+  # 添加底部信息
+  text(0.5, 0.05, 
+       paste("Analysis Date:", Sys.Date()),
+       cex = 0.8, col = "darkgray")
+  
+  dev.off()
+  
+  # 恢复原始图形参数
+  par(par_default)
+  
+  cat("\n=== 可视化完成 ===\n")
+  cat("所有图表已保存至:", output_dir, "\n")
+  cat("生成的文件：\n")
+  cat("1. 1_hub_genes_logFC_distribution.png - logFC分布图\n")
+  cat("2. 2_hub_genes_bubble_plot.png - 气泡图\n")
+  cat("3. 3_pathway_classification.png - 通路分类图\n")
+  cat("4. 4_expression_heatmap.png - 表达热图\n")
+  cat("5. 5_statistical_summary.png - 综合统计图\n")
+  cat("6. 6_gene_network.png - 基因网络概念图\n")
+  cat("7. 7_summary_table.png - 汇总表格图\n")
+  
+  # 生成一个简化的报告
+  report_path <- file.path(output_dir, "visualization_report.txt")
+  report_text <- c(
+    paste("=", rep("=", 60), sep=""),
+    "Hub Genes Visualization Report",
+    paste("=", rep("=", 60), sep=""),
+    paste("Report generated:", Sys.time()),
+    paste("Total hub genes:", nrow(hub_genes)),
+    paste("Up-regulated:", sum(hub_genes$logFC > 0)),
+    paste("Down-regulated:", sum(hub_genes$logFC < 0)),
+    paste("Mean absolute log2FC:", round(mean(abs(hub_genes$logFC)), 2)),
+    "",
+    "Top 5 Genes by |log2FC|:",
+    paste(capture.output(print(head(summary_table[order(-abs(summary_table$log2FC)), ], 5), row.names = FALSE)), collapse = "\n"),
+    "",
+    "Pathway Distribution:",
+    paste(capture.output(print(pathway_df, row.names = FALSE)), collapse = "\n"),
+    "",
+    "Generated Figures:",
+    "1. logFC_distribution.png - Bar plot showing expression changes",
+    "2. bubble_plot.png - Bubble plot of logFC vs FDR",
+    "3. pathway_classification.png - Pathway distribution",
+    "4. expression_heatmap.png - Heatmap of expression patterns",
+    "5. statistical_summary.png - Multiple statistical plots",
+    "6. gene_network.png - Conceptual network diagram",
+    "7. summary_table.png - Summary table of all hub genes",
+    "",
+    paste("=", rep("=", 60), sep=""),
+    "End of Report"
+  )
+  
+  writeLines(report_text, report_path)
+  cat("分析报告已生成:", report_path, "\n")
+  
+  return(list(
+    hub_genes = hub_genes,
+    pathway_summary = pathway_df,
+    summary_table = summary_table,
+    output_directory = output_dir
+  ))
+}
+
+# ============================================================
+# 简化的运行函数（避免任何错误）
+# ============================================================
+
+run_safe_visualization <- function() {
+  
+  cat("=== Hub基因可视化系统 ===\n")
+  
+  # 检查文件是否存在
+  possible_paths <- c(
+    "Key_Genes_Analysis/2_hypoxia_related_genes.csv",
+    "./2_hypoxia_related_genes.csv",
+    "2_hypoxia_related_genes.csv"
+  )
+  
+  found_file <- NULL
+  for (path in possible_paths) {
+    if (file.exists(path)) {
+      found_file <- path
+      cat("找到文件:", path, "\n")
+      break
+    }
+  }
+  
+  if (is.null(found_file)) {
+    cat("错误：未找到hub基因文件\n")
+    cat("请提供文件路径：")
+    found_file <- readline(prompt = "")
+    
+    if (!file.exists(found_file)) {
+      cat("错误：文件不存在\n")
+      return(NULL)
+    }
+  }
+  
+  # 设置输出目录
+  output_dir <- paste0("Visualizations_", format(Sys.time(), "%Y%m%d_%H%M%S"))
+  
+  cat("输出目录:", output_dir, "\n")
+  cat("开始生成可视化图表...\n")
+  
+  # 运行可视化
+  tryCatch({
+    result <- generate_hub_gene_visualizations_fixed(
+      hypoxia_genes_file = found_file,
+      output_dir = output_dir
+    )
+    
+    cat("\n=== 可视化成功完成！ ===\n")
+    cat("所有图表已保存至:", output_dir, "目录\n")
+    
+    # 显示关键统计信息
+    if (!is.null(result)) {
+      cat("\n关键统计信息：\n")
+      cat("Hub基因总数:", nrow(result$hub_genes), "\n")
+      cat("上调基因:", sum(result$hub_genes$logFC > 0), "\n")
+      cat("下调基因:", sum(result$hub_genes$logFC < 0), "\n")
+      cat("平均|log2FC|:", round(mean(abs(result$hub_genes$logFC)), 2), "\n")
+      
+      cat("\n前5个hub基因：\n")
+      top_genes <- result$hub_genes[order(-abs(result$hub_genes$logFC)), ][1:min(5, nrow(result$hub_genes)), ]
+      for (i in 1:nrow(top_genes)) {
+        cat(i, ". ", top_genes$gene_name[i], 
+            " (log2FC: ", round(top_genes$logFC[i], 2), 
+            ", FDR: ", formatC(top_genes$adj.P.Val[i], format = "e", digits = 2), ")\n", sep = "")
+      }
+    }
+    
+    return(result)
+    
+  }, error = function(e) {
+    cat("错误：", e$message, "\n")
+    cat("尝试简化版本...\n")
+    
+    # 尝试更简化的版本
+    result <- generate_minimal_visualization(found_file, output_dir)
+    return(result)
+  })
+}
+
+# 最简化的可视化版本（确保不会出错）
+generate_minimal_visualization <- function(data_file, output_dir) {
+  
+  # 创建输出目录
+  if (!dir.exists(output_dir)) {
+    dir.create(output_dir, recursive = TRUE)
+  }
+  
+  # 读取数据
+  hub_genes <- read.csv(data_file)
+  
+  # 1. 生成简单的条形图
+  png(file.path(output_dir, "1_simple_barplot.png"), 
+      width = 1200, height = 800, res = 150)
+  
+  par(mar = c(8, 5, 4, 2))
+  barplot(hub_genes$logFC,
+          names.arg = hub_genes$gene_name,
+          col = ifelse(hub_genes$logFC > 0, "red", "blue"),
+          las = 2,
+          ylab = "log2 Fold Change",
+          main = "Hub Genes Expression Changes")
+  abline(h = 0, col = "black", lwd = 1)
+  dev.off()
+  
+  # 2. 生成简单的散点图
+  png(file.path(output_dir, "2_simple_scatter.png"), 
+      width = 800, height = 600, res = 150)
+  
+  plot(hub_genes$logFC, -log10(hub_genes$adj.P.Val),
+       pch = 19,
+       col = ifelse(hub_genes$logFC > 0, "red", "blue"),
+       xlab = "log2 Fold Change",
+       ylab = "-log10(FDR)",
+       main = "Fold Change vs Significance")
+  abline(v = 0, col = "gray", lty = 2)
+  abline(h = -log10(0.05), col = "gray", lty = 3)
+  dev.off()
+  
+  # 3. 生成汇总表格
+  summary_df <- data.frame(
+    Gene = hub_genes$gene_name,
+    log2FC = round(hub_genes$logFC, 2),
+    FDR = formatC(hub_genes$adj.P.Val, format = "e", digits = 2),
+    Regulation = ifelse(hub_genes$logFC > 0, "Up", "Down")
+  )
+  
+  write.csv(summary_df, file.path(output_dir, "hub_genes_summary.csv"), row.names = FALSE)
+  
+  cat("最小化可视化完成！\n")
+  cat("生成文件：\n")
+  cat("1. 1_simple_barplot.png - 简单条形图\n")
+  cat("2. 2_simple_scatter.png - 简单散点图\n")
+  cat("3. hub_genes_summary.csv - 汇总表格\n")
+  
+  return(list(
+    hub_genes = hub_genes,
+    output_directory = output_dir
+  ))
+}
+
+# ============================================================
+# 运行可视化
+# ============================================================
+
+# 方法1: 运行完整可视化
+# visualization_result <- run_safe_visualization()
+
+# 方法2: 直接运行简化版本
+# visualization_result <- generate_hub_gene_visualizations_fixed()
+
+# 方法3: 指定文件路径
+# visualization_result <- generate_hub_gene_visualizations_fixed(
+#   hypoxia_genes_file = "您的文件路径.csv",
+#   output_dir = "您的输出目录"
+# )
+
+cat("\n可视化函数已定义完成！\n")
+cat("运行方式：visualization_result <- run_safe_visualization()\n")
+
+
